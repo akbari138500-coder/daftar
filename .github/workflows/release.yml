@@ -1,0 +1,56 @@
+name: Release APK (prebuilt LibreOffice engine)
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.10.2" }
+      - uses: actions/cache@v4
+        with: { path: ~/.cache/daftar, key: engine-lo-26.2.7.3-135 }
+      - name: Install office engine
+        run: ./scripts/fetch-engine.sh
+
+      - name: Signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.DAFTAR_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.DAFTAR_STORE_PASSWORD }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/sign"
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/sign/daftar.jks"
+            PASS="$STORE_PASSWORD"
+          else
+            # First release only: create the app's permanent key and hand it over as an artifact.
+            PASS="$(openssl rand -base64 24 | tr -d '/+=' )"
+            keytool -genkeypair -v -keystore "$RUNNER_TEMP/sign/daftar.jks" -alias daftar \
+              -keyalg RSA -keysize 4096 -validity 36500 -storepass "$PASS" -keypass "$PASS" \
+              -dname "CN=Daftar, O=Elyar Ghasemi, C=IR"
+            printf 'storePassword=%s\nkeyAlias=daftar\nkeyPassword=%s\n' "$PASS" "$PASS" > "$RUNNER_TEMP/sign/daftar-key.txt"
+            echo "NEW_KEY=1" >> "$GITHUB_ENV"
+          fi
+          printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=daftar\nkeyPassword=%s\n' \
+            "$RUNNER_TEMP/sign/daftar.jks" "$PASS" "$PASS" > keystore.properties
+
+      - run: gradle :app:assembleRelease --stacktrace
+
+      - name: Verify signature
+        run: |
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -n1)
+          "$ANDROID_HOME"/build-tools/*/apksigner verify --print-certs "$APK" | head -n 3
+          mv "$APK" "Daftar-$(grep versionName app/build.gradle.kts | head -1 | sed 's/.*"\(.*\)".*/\1/').apk"
+          ls -lh Daftar-*.apk
+
+      - uses: actions/upload-artifact@v4
+        with: { name: Daftar-release-apk, path: "Daftar-*.apk" }
+      - if: env.NEW_KEY == '1'
+        uses: actions/upload-artifact@v4
+        with: { name: SIGNING-KEY-BACKUP-ME, path: "${{ runner.temp }}/sign/*", retention-days: 7 }

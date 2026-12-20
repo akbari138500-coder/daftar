@@ -43,7 +43,8 @@
 
 ```bash
 export ANDROID_HOME=… ANDROID_NDK_HOME=…
-./scripts/build-engine.sh          # یک‌بار: هسته را برای arm64 می‌سازد و در engine/ می‌گذارد (۱ تا ۳ ساعت)
+./scripts/fetch-engine.sh          # موتور آماده‌ی LibreOffice 26.2 (چند ثانیه)
+# یا: ./scripts/build-engine.sh     # ساخت هسته‌ی Collabora از سورس (۱ تا ۳ ساعت)
 ./gradlew :app:assembleRelease     # (یا در Android Studio باز کن؛ wrapper را با `gradle wrapper` بساز)
 ```
 برای امضا، `keystore.properties` (storeFile/storePassword/keyAlias/keyPassword) را کنار پروژه بگذار؛ git آن را نادیده می‌گیرد.

@@ -36,17 +36,19 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            signingConfig = signingConfigs.getByName(if (keystoreProps.isNotEmpty()) "release" else "debug")
+            // No silent debug-key fallback: a store build signed with the wrong key can never be updated.
+            if (keystoreProps.isNotEmpty()) signingConfig = signingConfigs.getByName("release")
         }
     }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true }
     packaging {
-        jniLibs { useLegacyPackaging = false }        // .so stay uncompressed & mmap'd (16 KB aligned)
+        // The core .so is ~200 MB uncompressed: ship it compressed (APK ≈ 90 MB) and let
+        // the installer extract it, exactly like LibreOffice's own Android app does.
+        jniLibs { useLegacyPackaging = true }
         resources.excludes += setOf("/META-INF/{AL2.0,LGPL2.1}")
     }
-    androidResources { noCompress += listOf("rdb", "xcd", "rc", "res", "dat", "bin") }
 }
 
 dependencies {
