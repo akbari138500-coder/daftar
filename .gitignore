@@ -1,0 +1,7 @@
+.gradle/
+build/
+local.properties
+keystore.properties
+*.jks
+engine/src/main/jniLibs/
+engine/src/main/assets/

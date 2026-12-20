@@ -1,0 +1,2 @@
+-keep class org.libreoffice.** { *; }
+-dontwarn org.libreoffice.**

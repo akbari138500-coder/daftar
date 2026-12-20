@@ -1,0 +1,54 @@
+package app.mahdi.daftar.media
+
+import android.content.Context
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+
+/**
+ * Plays slide media. One player for the slide's sound (foreground), one for a
+ * transition/background sound, so a click-sound never kills the narration.
+ */
+class MediaController(ctx: Context) {
+    private val app = ctx.applicationContext
+    private val main: ExoPlayer = ExoPlayer.Builder(app).build()
+    private val background: ExoPlayer = ExoPlayer.Builder(app).build()
+
+    private val _playing = MutableStateFlow<SlideMedia?>(null)
+    val playing: StateFlow<SlideMedia?> = _playing
+
+    init {
+        main.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(state: Int) {
+                if (state == Player.STATE_ENDED) _playing.value = null
+            }
+        })
+    }
+
+    /** Called whenever a slide becomes visible (editor or slideshow). */
+    fun onSlideShown(media: List<SlideMedia>, autoStart: Boolean) {
+        stopAll()
+        if (!autoStart) return
+        media.firstOrNull { it.fromTransition }?.let { play(background, it) }
+        media.firstOrNull { it.autoplay && !it.fromTransition && !it.isVideo }?.let { toggle(it) }
+    }
+
+    fun toggle(m: SlideMedia) {
+        if (_playing.value == m && main.isPlaying) { main.pause(); _playing.value = null; return }
+        play(main, m); _playing.value = m
+    }
+
+    /** Video is shown by the UI in a PlayerView bound to this player. */
+    val videoPlayer: Player get() = main
+
+    private fun play(p: ExoPlayer, m: SlideMedia) {
+        p.setMediaItem(MediaItem.fromUri(android.net.Uri.fromFile(m.file)))
+        p.repeatMode = if (m.loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+        p.prepare(); p.play()
+    }
+
+    fun stopAll() { main.stop(); background.stop(); _playing.value = null }
+    fun release() { main.release(); background.release() }
+}

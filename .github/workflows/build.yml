@@ -1,0 +1,25 @@
+name: Build Daftar
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest   # the core build needs a large runner (≥16 GB RAM, 60 GB disk) or a self-hosted one
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - uses: android-actions/setup-android@v3
+      - run: sdkmanager "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
+      - name: Core build deps
+        run: sudo apt-get update && sudo apt-get install -y autoconf automake bison ccache flex gperf libtool make nasm pkg-config python3-dev zip unzip xsltproc libxml2-utils
+      - uses: actions/cache@v4
+        with: { path: ~/daftar-core, key: core-${{ runner.os }}-co-25.04 }
+      - name: Build office core
+        env: { ANDROID_NDK_HOME: "${{ env.ANDROID_HOME }}/ndk/27.2.12479018" }
+        run: ./scripts/build-engine.sh
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.10.2" }
+      - run: gradle :app:assembleRelease
+      - uses: actions/upload-artifact@v4
+        with: { name: Daftar-apk, path: app/build/outputs/apk/release/*.apk }
