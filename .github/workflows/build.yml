@@ -13,7 +13,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: "17" }
-      - uses: android-actions/setup-android@v3
+      # ubuntu-latest ships the Android SDK in $ANDROID_HOME (android-actions/setup-android currently
+      # fails on its sdkmanager license step), and AGP downloads any missing platform itself.
       - uses: actions/cache@v4
         with: { path: ~/.cache/daftar, key: engine-lo-26.2.7.3-135 }
       - name: Install office engine (prebuilt LibreOffice 26.2, pinned)
