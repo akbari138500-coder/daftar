@@ -87,5 +87,6 @@ GH_TOKEN=<توکن> bash scripts/build-engine.sh
 
 خروجی `out/engine-slim-arm64.tar.zst` است و با GH_TOKEN در ریلیز `engine-slim` آپلود می‌شود؛
 بعد در Actions: Build Daftar → Run workflow → engine = slim.
-`AGGRESSIVE=1` پایگاه‌داده، ماکروی BASIC و افزونه‌ها را هم حذف می‌کند (کوچک‌تر، ولی ممکن است بیلد نشود).
-`LTO=1` کتابخانه را کوچک‌تر و سریع‌تر می‌کند ولی رم زیادی می‌خواهد. `PRUNE_FONTS=1` فقط فونت‌های لازم را نگه می‌دارد.
+پیش‌فرض پایگاه‌داده و افزونه‌ها را هم حذف می‌کند؛ اگر بیلد نشد `SAFE=1` بزنید. ماکروها نگه داشته می‌شوند تا docm/xlsm/pptm موقع ذخیره ماکرویشان را از دست ندهند.
+در GitHub Actions: «Build slim office core» → Run workflow (اگر ۶ ساعت کافی نبود، دوباره اجرا کنید؛ از ccache ادامه می‌دهد).
+`LTO=1` کتابخانه را کوچک‌تر و سریع‌تر می‌کند ولی رم زیادی می‌خواهد. پیش‌فرض فقط فونت‌های لازم (Carlito، Caladea، Liberation، DejaVu، Amiri، Noto Naskh) می‌ماند؛ `PRUNE_FONTS=0` همه را نگه می‌دارد.

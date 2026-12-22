@@ -10,13 +10,15 @@
 # What goes:  Java, Python, BeanShell/JavaScript macros, help, spell dictionaries, galleries, templates,
 #             extensions UI, report builder, wiki publisher, Calc solvers, LibreLogo, Impress remote,
 #             SQL drivers, PDF import, Lotus WordPro, QR codes, online update, SDK, every UI language but fa/en-US.
-# AGGRESSIVE=1 also drops Base/database connectivity, BASIC macros and the extension mechanism.
-#   Those core switches are marked "work in progress" upstream: smaller, but may fail to build.
+#             Base/database connectivity and the extension mechanism (Daftar uses neither).
+# Kept on purpose: BASIC/VBA storage, so docm/xlsm/pptm keep their macros when Daftar saves them.
+# SAFE=1 keeps database connectivity + extensions (those core switches are "work in progress"
+#   upstream; use SAFE=1 if the default fails to build). AGGRESSIVE=1 also drops BASIC (macros may be lost on save).
 #
 # Env knobs:
 #   CORE_BRANCH   default distro/collabora/co-26.04
-#   AGGRESSIVE=1  see above              LTO=1  link-time optimisation (smaller/faster .so, needs lots of RAM)
-#   JOBS          default nproc          PRUNE_FONTS=1  keep only fonts needed for MS-Office metric fidelity
+#   SAFE=1 / AGGRESSIVE=1  see above     LTO=1  link-time optimisation (smaller/faster .so, needs lots of RAM)
+#   JOBS          default nproc          PRUNE_FONTS=0  keep every bundled font (default keeps only the MS-metric + Arabic-script ones)
 #   GH_TOKEN      if set, uploads the tarball to the repo release "engine-slim" so CI can use it
 set -euo pipefail
 
@@ -79,11 +81,12 @@ cat > autogen.input <<CONF
 --with-templates=no
 --with-theme=colibre
 CONF
-if [ "${AGGRESSIVE:-0}" = 1 ]; then
-  printf '%s\n' --disable-database-connectivity --disable-scripting --disable-extensions >> autogen.input
+if [ "${SAFE:-0}" != 1 ]; then
+  printf '%s\n' --disable-database-connectivity --disable-extensions >> autogen.input
 fi
+if [ "${AGGRESSIVE:-0}" = 1 ]; then echo --disable-scripting >> autogen.input; fi
 if [ "${LTO:-0}" = 1 ]; then echo --enable-lto >> autogen.input; fi
-echo "== configure ($CORE_BRANCH, AGGRESSIVE=${AGGRESSIVE:-0}, LTO=${LTO:-0}, jobs=$JOBS)"; cat autogen.input
+echo "== configure ($CORE_BRANCH, SAFE=${SAFE:-0}, AGGRESSIVE=${AGGRESSIVE:-0}, LTO=${LTO:-0}, jobs=$JOBS)"; cat autogen.input
 
 ./autogen.sh 2>&1 | tee "$LOG"
 echo "== make (log: $LOG)"; start=$(date +%s)
@@ -117,7 +120,7 @@ find "$A" -name 'images_*.zip' ! -name 'images_colibre.zip' -delete 2>/dev/null 
 rm -rf "$A"/share/gallery "$A"/share/template "$A"/share/wizards "$A"/share/Scripts/java \
        "$A"/share/Scripts/javascript "$A"/share/Scripts/beanshell "$A"/share/Scripts/python \
        "$A"/share/extensions "$A"/share/uno_packages "$A"/share/wordbook/*.dic.bak 2>/dev/null || true
-if [ "${PRUNE_FONTS:-0}" = 1 ]; then
+if [ "${PRUNE_FONTS:-1}" = 1 ]; then
   # metric-compatible fonts (Calibri→Carlito, Cambria→Caladea, Arial/Times/Courier→Liberation) + DejaVu + Amiri/Noto Naskh for Arabic script
   find "$A" -path '*fonts*' -type f \( -name '*.ttf' -o -name '*.otf' \) \
        ! -iname 'Carlito*' ! -iname 'Caladea*' ! -iname 'Liberation*' ! -iname 'DejaVuSans*' \

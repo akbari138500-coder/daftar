@@ -1,0 +1,84 @@
+name: Build slim office core
+
+# Builds the slim Collabora core (scripts/build-engine.sh) on a GitHub runner and publishes it
+# as release "engine-slim". A free runner has 4 cores, so the first build may not fit in one
+# 6-hour job: make is stopped at ~5h20m, ccache is saved anyway, and the next run resumes.
+on:
+  workflow_dispatch:
+    inputs:
+      safe:
+        description: "SAFE=1: keep database connectivity + extensions (use if the default fails)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          df -h / /mnt
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /usr/local/share/boost \
+                      /usr/local/lib/node_modules /opt/hostedtoolcache/CodeQL /usr/local/share/powershell \
+                      /usr/share/miniconda /opt/az /usr/local/julia* || true
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          sudo mkdir -p /mnt/work && sudo chown "$USER" /mnt/work
+          df -h / /mnt
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: /mnt/work/ccache
+          key: core-ccache-${{ github.run_id }}
+          restore-keys: core-ccache-
+
+      - name: Setup (deps, SDK, NDK r28c)
+        run: |
+          bash scripts/vm-setup.sh
+          echo "source ~/.daftar-env" >> ~/.bashrc
+
+      - name: Build core
+        id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SAFE: ${{ inputs.safe && '1' || '0' }}
+          WORK: /mnt/work
+          CCACHE_DIR: /mnt/work/ccache
+          JOBS: "4"
+        run: |
+          source ~/.daftar-env
+          export CCACHE_DIR=/mnt/work/ccache
+          ccache -M 9G; ccache -z
+          set +e
+          timeout 320m bash scripts/build-engine.sh
+          rc=$?
+          set -e
+          ccache -s || true
+          df -h /mnt
+          if [ $rc -eq 124 ]; then
+            echo "::warning::Time budget reached; ccache is saved. Run this workflow again to resume."
+            echo "resume=1" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          exit $rc
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: /mnt/work/ccache
+          key: core-ccache-${{ github.run_id }}
+
+      - name: Build log on failure
+        if: failure()
+        run: tail -n 300 /mnt/work/build.log || true
+
+      - uses: actions/upload-artifact@v4
+        if: steps.build.outputs.resume != '1' && success()
+        with: { name: engine-slim, path: out/engine-slim-arm64.tar.zst*, compression-level: 0 }
