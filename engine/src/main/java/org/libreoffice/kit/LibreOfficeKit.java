@@ -47,6 +47,12 @@ public final class LibreOfficeKit
 
     static boolean initializeDone = false;
 
+    // Daftar addition (pure Java, no JNI change): lets the caller see whether
+    // initializeNative() succeeded instead of calling into a null LOK handle.
+    public static synchronized boolean isInitialized() {
+        return initializeDone;
+    }
+
     // This init() method should be called from the upper Java level of
     // LO-based apps.
     public static synchronized void init(Activity activity)

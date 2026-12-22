@@ -17,8 +17,8 @@ android {
         applicationId = "app.mahdi.daftar"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 3
+        versionName = "1.0.2"
         ndk { abiFilters += "arm64-v8a" }
     }
     signingConfigs {
@@ -36,19 +36,23 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            // No silent debug-key fallback: a store build signed with the wrong key can never be updated.
-            if (keystoreProps.isNotEmpty()) signingConfig = signingConfigs.getByName("release")
+            // CI writes keystore.properties from the DAFTAR_KEYSTORE_* secrets (the app's permanent key, so
+            // updates install over earlier releases). Without it the APK is debug-signed: installable, but it
+            // cannot update a release-key install (uninstall first).
+            signingConfig = signingConfigs.getByName(if (keystoreProps.isNotEmpty()) "release" else "debug")
         }
     }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true }
     packaging {
-        // The core .so is ~200 MB uncompressed: ship it compressed (APK ≈ 90 MB) and let
-        // the installer extract it, exactly like LibreOffice's own Android app does.
-        jniLibs { useLegacyPackaging = true }
+        jniLibs { useLegacyPackaging = true }         // match upstream LO Viewer: compressed .so, extracted at install
         resources.excludes += setOf("/META-INF/{AL2.0,LGPL2.1}")
     }
+    // The core reads share/registry/*.xcd and program/*.rdb straight from the APK through AAssetManager;
+    // stored entries can be mapped instead of inflated on every start. (assets/unpack/** is copied to
+    // dataDir once by AssetUnpacker, so compressing those is fine.)
+    androidResources { noCompress += listOf("rdb", "xcd", "rc") }
 }
 
 dependencies {

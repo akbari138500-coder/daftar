@@ -6,12 +6,13 @@
 ## چرا این معماری
 
 باز و ویرایش کردن **همه** قالب‌ها بدون خرابی (doc/xls/ppt قدیمی، docx/xlsx/pptx، pptm/docm/xlsm، ppsx، odt/ods/odp، rtf، csv) فقط با یک موتور اداری کامل شدنی است.
-دفتر روی **هسته Collabora Office** (شاخه‌ی تولیدی LibreOffice با سازگاری بهتر با فایل‌های مایکروسافت، مجوز MPL-2.0) سوار است و از طریق **LibreOfficeKit (LOK)** با آن حرف می‌زند؛
-همان روشی که Collabora Office اندروید/iOS به کار می‌برد. رابط کاربری کاملاً بومی (Kotlin + Jetpack Compose) است، نه WebView.
+دفتر روی **هسته‌ی LibreOffice** (نسخه‌ی آماده‌ی 26.2 از F-Droid؛ یا Collabora با build-engine.sh، مجوز MPL-2.0) سوار است و از طریق **LibreOfficeKit (LOK)** با آن حرف می‌زند؛
+همان روشی که LibreOffice Viewer و Collabora Office اندروید به کار می‌برند. رابط کاربری کاملاً بومی (Kotlin + Jetpack Compose) است، نه WebView.
 
 ```
 :engine   — دروازه‌ی موتور
   org.libreoffice.kit.*        پیوندهای JNI خود LibreOffice (بدون تغییر، با build-engine.sh همگام می‌شوند)
+  AssetUnpacker                کپی assets/unpack به dataDir پیش از init (بدون آن موتور کرش می‌کند)
   OfficeEngine                 راه‌اندازی یک‌باره، یک thread اختصاصی برای همه‌ی فراخوانی‌های LOK، رمز سند
   DocSession                   یک سند باز: رندر تایل، ورودی، فرمان‌های UNO، ذخیره، رویدادهای تجزیه‌شده (Flow)
   Geometry / DocKind / Uno     مختصات twip، قالب‌ها، سازنده‌ی آرگومان‌های UNO
@@ -42,13 +43,23 @@
 ## ساخت
 
 ```bash
-export ANDROID_HOME=… ANDROID_NDK_HOME=…
-./scripts/fetch-engine.sh          # موتور آماده‌ی LibreOffice 26.2 (چند ثانیه)
-# یا: ./scripts/build-engine.sh     # ساخت هسته‌ی Collabora از سورس (۱ تا ۳ ساعت)
-./gradlew :app:assembleRelease     # (یا در Android Studio باز کن؛ wrapper را با `gradle wrapper` بساز)
+export ANDROID_HOME=…
+./scripts/fetch-engine.sh          # موتور آماده‌ی LibreOffice 26.2.7.3 از F-Droid (پین‌شده با SHA-256، چند ثانیه)
+# یا: ./scripts/build-engine.sh     # ساخت هسته از سورس (۱ تا ۳ ساعت)
+gradle :app:assembleRelease        # Gradle 8.10.2
 ```
-برای امضا، `keystore.properties` (storeFile/storePassword/keyAlias/keyPassword) را کنار پروژه بگذار؛ git آن را نادیده می‌گیرد.
-شاخه‌ی هسته با `CORE_BRANCH` عوض می‌شود (مثلاً یک شاخه‌ی libreoffice-*).
+در GitHub Actions، workflow «Build Daftar» (اجرای دستی یا تگ v*) همین مراحل را اجرا می‌کند و APK را با نام Daftar-apk می‌دهد.
+امضا: اگر secretهای `DAFTAR_KEYSTORE_BASE64` و `DAFTAR_STORE_PASSWORD` باشند، با کلید دائمی دفتر امضا می‌شود (نسخه‌ی جدید روی قبلی نصب می‌شود)؛
+وگرنه با کلید debug (قابل نصب، ولی برای نصب روی نسخه‌ی امضاشده با کلید دائمی باید اول آن را پاک کرد).
+محلی: `keystore.properties` (storeFile/storePassword/keyAlias/keyPassword) کنار پروژه؛ git آن را نادیده می‌گیرد.
+
+### راه‌اندازی موتور (نکته‌ی حیاتی)
+هسته انتظار دارد `assets/unpack/**` به‌صورت فایل واقعی در `dataDir` برنامه باشد (`program/*.rdb`، `etc/fonts/fonts.conf`، `user/fonts`).
+LibreOffice Viewer این کپی را خودش در Java انجام می‌دهد؛ نسخه‌های 1.0.0/1.0.1 دفتر این کار را نمی‌کردند و موتور هنگام راه‌اندازی کرش می‌کرد.
+از 1.0.2، `AssetUnpacker` این کپی را (با مهر نسخه، فقط بعد از نصب/به‌روزرسانی) پیش از `LibreOfficeKit.init` انجام می‌دهد.
+
+### گزارش خطا
+تنظیمات ← «ارسال گزارش خطا» (یا دکمه‌ی همین نام در صفحه‌ی خطای موتور): لاگ راه‌اندازی موتور، علت بسته‌شدن‌های قبلی (کرش native هم، اندروید ۱۱+)، آخرین کرش Java و logcat خود برنامه را در یک فایل متنی به اشتراک می‌گذارد.
 
 ## محدودیت‌های صادقانه
 
@@ -56,7 +67,6 @@ export ANDROID_HOME=… ANDROID_NDK_HOME=…
 - ماکروهای VBA اجرا نمی‌شوند (به دلایل امنیتی)، ولی هنگام ذخیره حفظ می‌شوند.
 - حجم APK با هسته حدود ۱۰۰ تا ۱۵۰ مگابایت است (فقط arm64-v8a).
 - قلم‌های فارسی سند اگر روی گوشی نباشند با Noto Naskh/Vazirmatn سیستم جایگزین می‌شوند.
-- این سورس بدون بیلد تحویل شده؛ اولین بیلد ممکن است چند خطای کامپایل جزئی داشته باشد.
 
 ## مجوزها
 

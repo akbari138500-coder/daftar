@@ -2,11 +2,15 @@
 # Installs a ready-made office core into :engine — no multi-hour core build.
 #
 # Source: the official LibreOffice for Android build published on F-Droid
-# (org.documentfoundation.libreoffice, LibreOffice 26.2.7.3, arm64-v8a, MPL-2.0).
-# Its liblo-native-code.so exports exactly the org.libreoffice.kit JNI API that
-# :engine binds to. The download is pinned by SHA-256.
+# (org.documentfoundation.libreoffice, LibreOffice 26.2.7.3, versionCode 135, arm64-v8a, MPL-2.0).
+# Its liblo-native-code.so exports exactly the org.libreoffice.kit JNI API in
+# engine/src/main/java/org/libreoffice/kit (checked symbol by symbol). Pinned by SHA-256.
 #
-# To use a self-built Collabora/LibreOffice core instead, run build-engine.sh.
+# Layout produced (what the core expects at runtime):
+#   jniLibs/arm64-v8a/*.so          liblo-native-code + NSS + libc++_shared (loaded by NativeLibLoader)
+#   assets/program, assets/share    read in place through AAssetManager ("file:///assets/...")
+#   assets/unpack/**                copied to the app's dataDir on first start by AssetUnpacker
+#                                   (program/*.rdb, etc/fonts/fonts.conf, user/fonts/*)
 set -euo pipefail
 URL="${ENGINE_APK_URL:-https://f-droid.org/repo/org.documentfoundation.libreoffice_135.apk}"
 SHA="${ENGINE_APK_SHA256:-e921bfb14170824572eb1e33643538803681226427948c245084f5e6356c3775}"
@@ -17,17 +21,27 @@ mkdir -p "$CACHE"
 APK="$CACHE/$(basename "$URL")"
 
 if [ ! -f "$APK" ] || ! echo "$SHA  $APK" | sha256sum -c --status; then
-  curl -fL --retry 3 -o "$APK" "$URL"
+  curl -fL --retry 5 --retry-delay 5 -o "$APK.tmp" "$URL"
+  mv "$APK.tmp" "$APK"
 fi
 echo "$SHA  $APK" | sha256sum -c
 
 rm -rf "$ENGINE/assets" "$ENGINE/jniLibs"
 mkdir -p "$ENGINE/assets" "$ENGINE/jniLibs/arm64-v8a"
-TMP="$(mktemp -d)"
-unzip -q "$APK" 'assets/*' 'lib/arm64-v8a/*' -x 'assets/dexopt/*' -d "$TMP"
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+unzip -q "$APK" 'assets/program/*' 'assets/share/*' 'assets/unpack/*' 'lib/arm64-v8a/*' -d "$TMP"
 cp -a "$TMP/assets/." "$ENGINE/assets/"
 cp -a "$TMP/lib/arm64-v8a/." "$ENGINE/jniLibs/arm64-v8a/"
-rm -rf "$TMP"
-test -f "$ENGINE/jniLibs/arm64-v8a/liblo-native-code.so"
+
+# Persian fonts for document rendering (Vazirmatn as the fallback for Persian text).
+cp "$HERE"/app/src/main/res/font/vazirmatn_*.ttf "$ENGINE/assets/unpack/user/fonts/"
+
+# Sanity: everything the runtime needs must be there.
+for f in jniLibs/arm64-v8a/liblo-native-code.so jniLibs/arm64-v8a/libc++_shared.so \
+         assets/program/fundamentalrc assets/program/services.rdb assets/share/registry/main.xcd \
+         assets/unpack/program/udkapi.rdb assets/unpack/program/offapi.rdb assets/unpack/program/sofficerc \
+         assets/unpack/etc/fonts/fonts.conf; do
+  test -s "$ENGINE/$f" || { echo "missing $f" >&2; exit 1; }
+done
 du -sh "$ENGINE/jniLibs" "$ENGINE/assets"
 echo "Engine installed (LibreOffice 26.2.7.3)."

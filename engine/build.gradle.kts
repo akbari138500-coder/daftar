@@ -11,7 +11,7 @@ android {
         consumerProguardFiles("consumer-rules.pro")
         ndk { abiFilters += "arm64-v8a" }
     }
-    // Filled by scripts/fetch-engine.sh (prebuilt LibreOffice) or scripts/build-engine.sh from the Collabora/LibreOffice core build:
+    // Filled by scripts/fetch-engine.sh (prebuilt LibreOffice 26.2, F-Droid) or scripts/build-engine.sh:
     //   src/main/jniLibs/arm64-v8a/liblo-native-code.so (+ NSS, libc++_shared)
     //   src/main/assets/**  (program/, share/, unpack/ … exactly as core packages them)
     sourceSets["main"].jniLibs.srcDirs("src/main/jniLibs")

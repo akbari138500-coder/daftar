@@ -43,7 +43,8 @@ private fun filterOf(ext: String) = when (colorOf(ext)) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun HomeScreen(onOpen: (Uri) -> Unit, onNew: (BlankKind) -> Unit, onSettings: () -> Unit) {
+fun HomeScreen(onOpen: (Uri) -> Unit, onNew: (BlankKind) -> Unit, onSettings: () -> Unit,
+               engineError: String? = null, onRetry: () -> Unit = {}, onReport: () -> Unit = {}) {
     val app = LocalContext.current.applicationContext as DaftarApp
     val recents by app.recents.recents.collectAsState(initial = emptyList())
     val scope = rememberCoroutineScope()
@@ -69,6 +70,18 @@ fun HomeScreen(onOpen: (Uri) -> Unit, onNew: (BlankKind) -> Unit, onSettings: ()
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     TextButton(onClick = onSettings) { Text("⚙", fontSize = 22.sp) }
+                }
+                if (engineError != null) {
+                    Spacer(Modifier.height(12.dp))
+                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
+                        Column(Modifier.padding(14.dp)) {
+                            Text(engineError, style = MaterialTheme.typography.bodyMedium)
+                            Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(onClick = onRetry) { Text("تلاش دوباره") }
+                                OutlinedButton(onClick = onReport) { Text("ارسال گزارش") }
+                            }
+                        }
+                    }
                 }
                 Spacer(Modifier.height(20.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -138,7 +151,7 @@ private fun NewTile(title: String, sub: String, color: Color, modifier: Modifier
 }
 
 @Composable
-fun SettingsScreen(theme: String, onTheme: (String) -> Unit, onBack: () -> Unit) {
+fun SettingsScreen(theme: String, onTheme: (String) -> Unit, onReport: () -> Unit = {}, onBack: () -> Unit) {
     Column(Modifier.fillMaxSize().padding(20.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onBack) { Text("→") }
@@ -151,8 +164,12 @@ fun SettingsScreen(theme: String, onTheme: (String) -> Unit, onBack: () -> Unit)
             }
         }
         Text("درباره", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(top = 24.dp, bottom = 8.dp))
-        Text("دفتر بر پایه موتور Collabora Office / LibreOffice (مجوز MPL-2.0) ساخته شده و همه پردازش روی خود گوشی انجام می‌شود. " +
+        Text("دفتر بر پایه موتور LibreOffice (مجوز MPL-2.0) ساخته شده و همه پردازش روی خود گوشی انجام می‌شود. " +
             "پخش صدا و ویدیوی ارائه‌ها با AndroidX Media3 (Apache-2.0). قلم‌ها: وزیرمتن و امیری (SIL OFL).",
             style = MaterialTheme.typography.bodyMedium)
+        Text("عیب‌یابی", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(top = 24.dp, bottom = 8.dp))
+        Text("اگر برنامه بسته شد یا فایلی باز نشد، گزارش (بدون محتوای سندها) را بفرست تا مشکل پیدا شود.",
+            style = MaterialTheme.typography.bodyMedium)
+        OutlinedButton(onClick = onReport, modifier = Modifier.padding(top = 8.dp)) { Text("ارسال گزارش خطا") }
     }
 }

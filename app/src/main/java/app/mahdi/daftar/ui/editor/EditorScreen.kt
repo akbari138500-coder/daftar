@@ -46,6 +46,9 @@ fun EditorScreen(uri: Uri?, blank: BlankKind?, onClose: () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     LaunchedEffect(Unit) { vm.open(uri, blank) }
+    // Coming back to this document (another one may have been opened on top): reclaim core callbacks.
+    val readySession = (vm.phase as? EditorViewModel.Phase.Ready)?.session
+    LaunchedEffect(readySession) { if (readySession != null) vm.onShown() }
 
     var input by remember { mutableStateOf<DocInputView?>(null) }
     var menu by remember { mutableStateOf(false) }
@@ -207,7 +210,9 @@ fun EditorScreen(uri: Uri?, blank: BlankKind?, onClose: () -> Unit) {
     if (askClose) {
         AlertDialog(onDismissRequest = { askClose = false },
             title = { Text("تغییرات ذخیره شود؟") },
-            confirmButton = { TextButton(onClick = { askClose = false; vm.save(); onClose() }) { Text("ذخیره") } },
+            // Wait for the save to finish before leaving: closing the screen destroys the document.
+            confirmButton = { TextButton(onClick = { askClose = false
+                scope.launch { if (vm.saveNow()) onClose() } }) { Text("ذخیره") } },
             dismissButton = {
                 Row {
                     TextButton(onClick = { askClose = false; onClose() }) { Text("ذخیره نکن") }
@@ -226,14 +231,16 @@ fun EditorScreen(uri: Uri?, blank: BlankKind?, onClose: () -> Unit) {
     }
 }
 
-/** Slide thumbnails; tap to go to a slide. */
+/** Slide thumbnails; tap to go to a slide. Rendered once and cached; refreshed after edits. */
 @Composable
 private fun SlideStrip(vm: EditorViewModel) {
+    val state = androidx.compose.foundation.lazy.rememberLazyListState()
+    val visible by remember { derivedStateOf { state.layoutInfo.visibleItemsInfo.map { it.index } } }
+    LaunchedEffect(visible, vm.thumbsVersion, vm.parts.size) { vm.requestThumbnails(visible, 220) }
     LazyRow(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(6.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        state = state, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         itemsIndexed(vm.parts) { i, _ ->
-            var img by remember(i, vm.tilesVersion / 50) { mutableStateOf<ImageBitmap?>(null) }
-            LaunchedEffect(i, vm.tilesVersion / 50) { img = vm.thumbnail(i, 220)?.asImageBitmap() }
+            val img = remember(i, vm.thumbsVersion) { vm.cachedThumbnail(i)?.asImageBitmap() }
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Box(Modifier.width(110.dp).height(62.dp).clip(RoundedCornerShape(6.dp))
                     .border(if (i == vm.part) 2.dp else 1.dp,

@@ -156,6 +156,15 @@ public class Document {
      */
     private native void bindMessageCallback();
 
+    /**
+     * Daftar addition (pure Java, no JNI change): the JNI layer keeps ONE global
+     * callback target for documents, so the most recently loaded document steals
+     * it. Call this when an older document becomes the visible one again.
+     */
+    public void rebindMessageCallback() {
+        bindMessageCallback();
+    }
+
     public native void destroy();
 
     public native int getPart();

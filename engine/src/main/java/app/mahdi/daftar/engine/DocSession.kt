@@ -51,6 +51,7 @@ class DocSession internal constructor(
     private val pendingResults = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
     @Volatile var modified = false; private set
     @Volatile private var closed = false
+    internal val isClosed get() = closed
     /** True while a thumbnail temporarily switches parts: those switches are not the user's. */
     @Volatile private var thumbnailing = false
 
@@ -132,7 +133,8 @@ class DocSession internal constructor(
     }
 
     /** Whole current part (a slide) scaled to [w]×[h] — slideshow & thumbnails. */
-    suspend fun renderPart(w: Int, h: Int): Bitmap = lok {
+    suspend fun renderPart(width: Int, height: Int): Bitmap = lok {
+        val w = width.coerceIn(1, 8192); val h = height.coerceIn(1, 8192)
         val buf = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
         paintTile(buf, w, h, 0, 0, documentWidth.toInt(), documentHeight.toInt())
         buf.rewind()
@@ -140,16 +142,21 @@ class DocSession internal constructor(
     }
 
     /** Thumbnail of part [index] (slide / sheet) without leaving the current part visibly. */
-    suspend fun renderThumbnail(index: Int, widthPx: Int): Bitmap = lok {
+    suspend fun renderThumbnail(index: Int, width: Int): Bitmap = lok {
+        val widthPx = width.coerceIn(1, 2048)
         val cur = part
         thumbnailing = true
-        if (cur != index) setPart(index)
-        val w = documentWidth.coerceAtLeast(1); val h = documentHeight.coerceAtLeast(1)
-        val hp = (widthPx * h / w).toInt().coerceIn(1, widthPx * 3)
-        val buf = ByteBuffer.allocateDirect(widthPx * hp * 4).order(ByteOrder.nativeOrder())
-        paintTile(buf, widthPx, hp, 0, 0, w.toInt(), h.toInt())
-        if (cur != index) setPart(cur)
-        thumbnailing = false
+        val (buf, hp) = try {
+            if (cur != index) setPart(index)
+            val w = documentWidth.coerceAtLeast(1); val h = documentHeight.coerceAtLeast(1)
+            val height = (widthPx * h / w).toInt().coerceIn(1, widthPx * 3)
+            val b = ByteBuffer.allocateDirect(widthPx * height * 4).order(ByteOrder.nativeOrder())
+            paintTile(b, widthPx, height, 0, 0, w.toInt(), h.toInt())
+            b to height
+        } finally {
+            if (part != cur) setPart(cur)
+            thumbnailing = false
+        }
         buf.rewind()
         Bitmap.createBitmap(widthPx, hp, Bitmap.Config.ARGB_8888).apply { copyPixelsFromBuffer(buf) }
     }
@@ -210,16 +217,26 @@ class DocSession internal constructor(
 
     /** Export a copy in another format ("pdf", "docx", …). */
     suspend fun saveAs(target: File, format: String) = lok {
-        saveAs(target.toURI().toString(), format, if (format == "pdf") "" else "TakeOwnership=false")
+        saveAs(OfficeEngine.fileUrl(target), format, if (format == "pdf") "" else "TakeOwnership=false")
+    }
+
+    /**
+     * Makes this document the receiver of core callbacks again. The JNI layer has a
+     * single callback slot for documents, so a document opened later steals it.
+     */
+    suspend fun activate() = lok {
+        OfficeEngine.claimCallbacks(this@DocSession) { rebindMessageCallback() }
     }
 
     suspend fun close() {
         if (closed) return
         withContext(OfficeEngine.dispatcher) {
+            if (closed) return@withContext
             closed = true
             runCatching { doc.setMessageCallback(null); doc.destroy() }
+            OfficeEngine.released(this@DocSession)
+            buffer = null
         }
-        buffer = null
     }
 }
 

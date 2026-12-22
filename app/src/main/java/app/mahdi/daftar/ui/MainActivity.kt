@@ -24,56 +24,66 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import app.mahdi.daftar.DaftarApp
 import app.mahdi.daftar.data.BlankKind
+import app.mahdi.daftar.CrashReporter
+import app.mahdi.daftar.engine.EngineState
 import app.mahdi.daftar.engine.OfficeEngine
-import app.mahdi.daftar.engine.EngineException
 import app.mahdi.daftar.ui.editor.EditorScreen
 import app.mahdi.daftar.ui.home.HomeScreen
 import app.mahdi.daftar.ui.home.SettingsScreen
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
-    private val engineState = mutableStateOf<String?>("starting")   // null = ready, else status/error
     private val incoming = mutableStateOf<Uri?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        lifecycleScope.launch {
-            engineState.value = try { OfficeEngine.start(this@MainActivity); null }
-                catch (e: EngineException) { e.faMessage }
-        }
+        if (!OfficeEngine.isStarted && OfficeEngine.previousInitCrashed(this) && CrashReporter.lastExitWasCrash(this)) {
+            // Previous launch died inside native init: don't crash-loop. The user can retry or send a report.
+            crashedBefore.value = true
+        } else startEngine()
         incoming.value = uriFrom(intent)
         val app = application as DaftarApp
         setContent {
             val theme by app.recents.theme.collectAsState(initial = "system")
+            val engine by OfficeEngine.state.collectAsState()
+            val status: EngineState = if (crashedBefore.value) EngineState.Failed(
+                "راه‌اندازی موتور دفعه قبل وسط کار متوقف شد (برنامه بسته شد). «تلاش دوباره» را بزن؛ اگر باز هم بسته شد، «ارسال گزارش» را بفرست.")
+                else engine
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
                 DaftarTheme(theme) {
                     Surface(color = MaterialTheme.colorScheme.background) {
                         val nav = rememberNavController()
-                        val status = engineState.value
                         LaunchedEffect(incoming.value, status) {
                             val u = incoming.value
-                            if (u != null && status == null) { incoming.value = null; nav.openDoc(u) }
+                            if (u != null && status is EngineState.Ready) { incoming.value = null; nav.openDoc(u) }
                         }
                         NavHost(nav, startDestination = "home", modifier = Modifier.systemBarsPadding()) {
                             composable("home") {
                                 HomeScreen(onOpen = { nav.openDoc(it) },
                                     onNew = { nav.navigate("new/${it.name}") },
-                                    onSettings = { nav.navigate("settings") })
+                                    onSettings = { nav.navigate("settings") },
+                                    engineError = (status as? EngineState.Failed)?.message,
+                                    onRetry = { startEngine() }, onReport = { shareReport() })
                             }
                             composable("doc?u={u}", arguments = listOf(navArgument("u") { type = NavType.StringType; defaultValue = "" })) { e ->
-                                EngineGate(status) {
-                                    EditorScreen(Uri.parse(e.arguments?.getString("u")), null) { nav.popBackStack() }
+                                EngineGate(status, onRetry = { startEngine() }, onReport = { shareReport() }) {
+                                    EditorScreen(Uri.parse(e.arguments?.getString("u").orEmpty()), null) { nav.popBackStack() }
                                 }
                             }
                             composable("new/{k}") { e ->
-                                EngineGate(status) {
-                                    EditorScreen(null, BlankKind.valueOf(e.arguments?.getString("k") ?: "TEXT")) { nav.popBackStack() }
+                                EngineGate(status, onRetry = { startEngine() }, onReport = { shareReport() }) {
+                                    val kind = runCatching { BlankKind.valueOf(e.arguments?.getString("k") ?: "TEXT") }.getOrDefault(BlankKind.TEXT)
+                                    EditorScreen(null, kind) { nav.popBackStack() }
                                 }
                             }
                             composable("settings") {
                                 val scope = rememberCoroutineScope()
-                                SettingsScreen(theme, { t -> scope.launch { app.recents.setTheme(t) } }) { nav.popBackStack() }
+                                SettingsScreen(theme, { t -> scope.launch { app.recents.setTheme(t) } },
+                                    onReport = { shareReport() }) { nav.popBackStack() }
                             }
                         }
                         PasswordPrompt()
@@ -83,8 +93,29 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val crashedBefore = mutableStateOf(false)
+
+    fun startEngine() {
+        crashedBefore.value = false
+        OfficeEngine.clearInitMarker(this)
+        // App-wide scope: rotating or leaving the screen must not cancel a half-done native init.
+        (application as DaftarApp).appScope.launch {
+            try { OfficeEngine.start(this@MainActivity) }
+            catch (e: CancellationException) { throw e }
+            catch (_: Throwable) { /* state flow already carries the failure */ }
+        }
+    }
+
+    private fun shareReport() {
+        lifecycleScope.launch {
+            val f = withContext(Dispatchers.IO) { runCatching { CrashReporter.buildReport(this@MainActivity) }.getOrNull() }
+            if (f != null) runCatching { startActivity(CrashReporter.shareIntent(this@MainActivity, f)) }
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         uriFrom(intent)?.let { incoming.value = it }
     }
 
@@ -96,19 +127,30 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private fun NavHostController.openDoc(u: Uri) = navigate("doc?u=" + Uri.encode(u.toString()))
+private fun NavHostController.openDoc(u: Uri) = navigate("doc?u=" + Uri.encode(u.toString())) { launchSingleTop = true }
 
 @Composable
-private fun EngineGate(status: String?, content: @Composable () -> Unit) {
+private fun EngineGate(status: EngineState, onRetry: () -> Unit, onReport: () -> Unit, content: @Composable () -> Unit) {
     when (status) {
-        null -> content()
-        "starting" -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        EngineState.Ready -> content()
+        is EngineState.Failed -> Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                CircularProgressIndicator(); Spacer(Modifier.height(12.dp))
-                Text("آماده‌سازی موتور اسناد…")
+                Text(status.message, style = MaterialTheme.typography.bodyLarge)
+                Spacer(Modifier.height(16.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = onRetry) { Text("تلاش دوباره") }
+                    OutlinedButton(onClick = onReport) { Text("ارسال گزارش") }
+                }
             }
         }
-        else -> Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) { Text(status) }
+        is EngineState.Starting, EngineState.Idle -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                val p = (status as? EngineState.Starting)?.progress
+                if (p != null) CircularProgressIndicator(progress = { p }) else CircularProgressIndicator()
+                Spacer(Modifier.height(12.dp))
+                Text((status as? EngineState.Starting)?.step ?: "آماده‌سازی موتور اسناد…")
+            }
+        }
     }
 }
 

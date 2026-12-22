@@ -73,7 +73,9 @@ class DocInputView(ctx: Context, private val sink: (InputOp) -> Unit) : View(ctx
         private var composing = ""
 
         private fun replaceComposing(new: String) {
-            val common = composing.commonPrefixWith(new).length
+            var common = composing.commonPrefixWith(new).length
+            // Never split a surrogate pair (emoji): back up to the pair's start.
+            if (common > 0 && Character.isHighSurrogate(composing.getOrElse(common - 1) { ' ' })) common--
             repeat(composing.codePointCount(common, composing.length)) { sink(InputOp.Key(Keys.BACKSPACE)) }
             val tail = new.substring(common)
             if (tail.isNotEmpty()) sink(InputOp.Text(tail))

@@ -69,7 +69,9 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     val kind get() = session?.kind ?: DocKind.OTHER
     val states get() = session?.states
 
-    val media = MediaController(app)
+    /** Two ExoPlayers are only worth creating for presentations: built on first use. */
+    private val mediaLazy = lazy { MediaController(app) }
+    val media by mediaLazy
 
     /** Where «ذخیره» writes after a «ذخیره به‌عنوان» (blank or read-only sources). */
     private var saveTarget: Pair<Uri, String>? = null
@@ -105,7 +107,9 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 is DocEvent.Selection -> selection = e.rects
                 is DocEvent.CellCursor -> cellCursor = e.rect
                 is DocEvent.Formula -> formula = e.text
-                is DocEvent.PartChanged -> if (e.part != part) { part = e.part; refreshSize() }
+                // Part switches made for thumbnails can be reported late: trust the core's current part.
+                is DocEvent.PartChanged -> { val real = runCatching { s.part() }.getOrNull()
+                    if (real != null && real != part) { part = real; refreshSize() } }
                 DocEvent.SizeChanged -> { refreshSize(); refreshParts() }
                 DocEvent.SearchNotFound -> message = "چیزی پیدا نشد."
                 is DocEvent.Hyperlink -> message = "پیوند: ${e.url}"
@@ -134,7 +138,18 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         onSlideVisible(part, autoStart = false)
     }
 
-    fun onSlideVisible(i: Int, autoStart: Boolean) = media.onSlideShown(slideMedia[i].orEmpty(), autoStart)
+    fun onSlideVisible(i: Int, autoStart: Boolean) {
+        val items = slideMedia[i].orEmpty()
+        if (items.isEmpty() && !mediaLazy.isInitialized()) return
+        media.onSlideShown(items, autoStart)
+    }
+
+    /** The screen is visible again: take back the core's single document-callback slot. */
+    fun onShown() = viewModelScope.launch {
+        val s = session ?: return@launch
+        runCatching { s.activate() }
+        clearTiles()
+    }
 
     // ------------------------------------------------------------------ tiles
     private val maxKb = (Runtime.getRuntime().maxMemory() / 1024 / 5).toInt()
@@ -142,47 +157,101 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         override fun sizeOf(key: TileKey, value: Bitmap) = value.byteCount / 1024
     }
     private val inFlight = Collections.synchronizedSet(HashSet<TileKey>())
+    /** Tiles whose content changed: still drawn (no flicker) but re-rendered. key → invalidation generation. */
+    private val stale = java.util.concurrent.ConcurrentHashMap<TileKey, Int>()
+    private val generation = java.util.concurrent.atomic.AtomicInteger()
     private val renderScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private var lastZoomLevel = Int.MIN_VALUE
+    @Volatile private var lastZoomLevel = Int.MIN_VALUE
+    /** Zoom level the canvas currently draws; queued tiles of other levels are skipped. */
+    @Volatile var visibleLevel = Int.MIN_VALUE
 
     fun tile(key: TileKey): Bitmap? = tiles.get(key)
 
-    /** Requests a tile; recomposes via [tilesVersion] when it lands. */
+    /** Requests a tile (or a fresh copy of a stale one); recomposes via [tilesVersion] when it lands. */
     fun requestTile(key: TileKey) {
         val s = session ?: return
-        if (tiles.get(key) != null || !inFlight.add(key)) return
+        if (tiles.get(key) != null && !stale.containsKey(key)) return
+        if (!inFlight.add(key)) return
+        val startGen = generation.get()
         renderScope.launch {
             try {
+                if (key.part != part || (visibleLevel != Int.MIN_VALUE && key.level != visibleLevel)) return@launch
                 val tw = tileTwips(key.level)
                 if (key.level != lastZoomLevel && kind == DocKind.SPREADSHEET) {
                     lastZoomLevel = key.level; s.setZoom(TILE_PX, tw.toInt())
                 }
-                if (key.part != part) return@launch
                 val bmp = s.renderTile(TILE_PX, TwipRect(key.col * tw, key.row * tw, tw, tw))
                 tiles.put(key, bmp)
+                // Only clear the stale mark if nothing invalidated this tile after we started.
+                stale[key]?.let { g -> if (g <= startGen) stale.remove(key, g) }
                 withContext(Dispatchers.Main) { tilesVersion++ }
+            } catch (e: CancellationException) { throw e
             } catch (_: Throwable) {
             } finally { inFlight.remove(key) }
         }
     }
 
     private fun invalidate(r: TwipRect?, p: Int?) {
-        if (r == null) { clearTiles(); return }
-        val snapshot = tiles.snapshot().keys
-        for (k in snapshot) {
-            if (p != null && k.part != p) continue
+        val g = generation.incrementAndGet()
+        if (p != null && p != part) {
+            // Another part (e.g. a thumbnail switch): drop its tiles, keep the visible ones.
+            tiles.snapshot().keys.filter { it.part == p }.forEach { tiles.remove(it) }
+            return
+        }
+        // A thumbnail pass switches parts back and forth; coalesce its whole-view invalidations into one.
+        if (r == null && thumbJob?.isActive == true) { pendingFullInvalidate = true; return }
+        for (k in tiles.snapshot().keys) {
+            if (k.part != part) continue
+            if (r == null) { stale[k] = g; continue }
             val tw = tileTwips(k.level)
-            if (TwipRect(k.col * tw, k.row * tw, tw, tw).intersects(r)) tiles.remove(k)
+            if (TwipRect(k.col * tw, k.row * tw, tw, tw).intersects(r)) stale[k] = g
         }
         tilesVersion++
     }
-    private fun clearTiles() { tiles.evictAll(); tilesVersion++ }
+    private fun clearTiles() { generation.incrementAndGet(); stale.clear(); tiles.evictAll(); tilesVersion++ }
+
+    // ------------------------------------------------------------------ thumbnails
+    private val thumbs = java.util.concurrent.ConcurrentHashMap<Int, Bitmap>()
+    private val dirtyThumbs = Collections.synchronizedSet(HashSet<Int>())
+    var thumbsVersion by mutableIntStateOf(0); private set
+    private var thumbJob: Job? = null
+    private var pendingFullInvalidate = false
+
+    fun cachedThumbnail(i: Int): Bitmap? = thumbs[i]
+
+    /** Renders missing/dirty thumbnails, at most one pass at a time. */
+    fun requestThumbnails(indices: Collection<Int>, w: Int) {
+        if (thumbJob?.isActive == true) return
+        val todo = indices.filter { thumbs[it] == null || it in dirtyThumbs }
+        if (todo.isEmpty()) return
+        thumbJob = viewModelScope.launch {
+            for (i in todo) {
+                dirtyThumbs.remove(i)
+                val b = thumbnail(i, w) ?: continue
+                thumbs[i] = b; thumbsVersion++
+            }
+        }.also { job ->
+            job.invokeOnCompletion {
+                viewModelScope.launch { if (pendingFullInvalidate) { pendingFullInvalidate = false; invalidate(null, null) } }
+            }
+        }
+    }
+
+    /** After an edit, refresh the current slide's thumbnail once things settle (not on every invalidation:
+     *  rendering a thumbnail switches parts, which itself invalidates). */
+    private var editDebounce: Job? = null
+    private fun markEdited() {
+        if (kind != DocKind.PRESENTATION) return
+        editDebounce?.cancel()
+        editDebounce = viewModelScope.launch { delay(1500); dirtyThumbs.add(part); thumbsVersion++ }
+    }
 
     // ------------------------------------------------------------------ input
     private val input = Channel<InputOp>(Channel.UNLIMITED)
     fun send(op: InputOp) { input.trySend(op) }
     private suspend fun applyInput(op: InputOp) {
         val s = session ?: return
+        markEdited()
         when (op) {
             is InputOp.Text -> s.typeText(op.s)
             is InputOp.Key -> s.pressKey(op.code, op.mods)
@@ -194,6 +263,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
     fun uno(cmd: String, args: JSONObject? = null) = viewModelScope.launch {
         if (!editing && cmd !in READ_ONLY_COMMANDS) editing = true
+        if (cmd !in READ_ONLY_COMMANDS) markEdited()
         session?.uno(cmd, args)
     }
 
@@ -220,7 +290,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
     fun search(text: String, backwards: Boolean) = uno(".uno:ExecuteSearch", Uno.search(text, backwards))
     fun replaceAll(find: String, with: String) = uno(".uno:ExecuteSearch", Uno.replaceAll(find, with))
-    fun insertImage(file: File) = uno(".uno:InsertGraphic", Uno.args("FileName" to file.toURI().toString()))
+    fun insertImage(file: File) = uno(".uno:InsertGraphic", Uno.args("FileName" to OfficeEngine.fileUrl(file)))
 
     suspend fun copySelection(): String = session?.selectedText().orEmpty()
     fun paste(text: String) = viewModelScope.launch { session?.paste(text) }
@@ -229,8 +299,11 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     val isModified get() = session?.modified == true
 
     /** «ذخیره»: in place when we can, otherwise ask for a destination. */
-    fun save() = viewModelScope.launch {
-        val s = session ?: return@launch; val d = localDoc ?: return@launch
+    fun save() = viewModelScope.launch { saveNow() }
+
+    /** Saves and reports whether the document is now safely stored (false: failed or needs a destination). */
+    suspend fun saveNow(): Boolean {
+        val s = session ?: return false; val d = localDoc ?: return false
         busy = "در حال ذخیره…"
         try {
             val target = saveTarget
@@ -240,12 +313,15 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                     if (!s.save()) throw DocException("ذخیره ناموفق بود.")
                     repo.writeBack(d)
                 }
-                else -> { pendingSaveAs = defaultExt(d); return@launch }
+                else -> { pendingSaveAs = defaultExt(d); return false }
             }
             message = "ذخیره شد ✓"
+            return true
+        } catch (e: CancellationException) { throw e
         } catch (e: DocException) { message = e.faMessage
         } catch (e: Throwable) { message = "ذخیره ناموفق بود." }
         finally { busy = null }
+        return false
     }
 
     fun saveAs(target: Uri, ext: String, remember: Boolean = true) = viewModelScope.launch {
@@ -255,6 +331,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             exportTo(s, target, ext)
             if (remember && ext != "pdf") saveTarget = target to ext
             message = "ذخیره شد ✓"
+        } catch (e: CancellationException) { throw e
         } catch (e: Throwable) { message = (e as? DocException)?.faMessage ?: "ذخیره ناموفق بود." }
         finally { busy = null }
     }
@@ -285,12 +362,12 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     val title get() = localDoc?.displayName ?: ""
 
     override fun onCleared() {
-        media.release()
+        if (mediaLazy.isInitialized()) media.release()
         renderScope.cancel()
         val s = session
         // The session must be destroyed on the lok thread even though viewModelScope is gone.
         if (s != null) CoroutineScope(OfficeEngine.dispatcher + NonCancellable).launch { s.close() }
-        tiles.evictAll()
+        tiles.evictAll(); thumbs.clear()
     }
 
     companion object {

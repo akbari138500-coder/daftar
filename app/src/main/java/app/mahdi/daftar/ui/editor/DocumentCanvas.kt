@@ -100,8 +100,10 @@ fun DocumentCanvas(vm: EditorViewModel, onUserTap: () -> Unit, modifier: Modifie
             drawRect(paper, pageOff, pageSize)
 
             val level = EditorViewModel.levelFor(sc()).coerceIn(-8, 12)
+            vm.visibleLevel = level
             val tw = EditorViewModel.tileTwips(level).toDouble()
             val tilePx = (tw * sc()).toFloat()
+            if (tilePx < 1f) return@Canvas
             val c0 = floor(off.x / tilePx).toInt().coerceAtLeast(0)
             val r0 = floor(off.y / tilePx).toInt().coerceAtLeast(0)
             val c1 = minOf(((off.x + size.width) / tilePx).toInt(), (vm.docW / tw).toInt())
@@ -109,7 +111,8 @@ fun DocumentCanvas(vm: EditorViewModel, onUserTap: () -> Unit, modifier: Modifie
             for (r in r0..r1) for (c in c0..c1) {
                 val key = TileKey(vm.part, level, c, r)
                 val bmp = vm.tile(key)
-                if (bmp == null) { vm.requestTile(key); continue }
+                vm.requestTile(key)              // no-op for fresh tiles; re-renders stale ones
+                if (bmp == null) continue
                 drawImage(bmp.asImageBitmap(),
                     dstOffset = IO((c * tilePx - off.x).roundToInt(), (r * tilePx - off.y).roundToInt()),
                     dstSize = IntSize(tilePx.roundToInt() + 1, tilePx.roundToInt() + 1))
