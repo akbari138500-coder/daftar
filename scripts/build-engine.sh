@@ -10,14 +10,14 @@
 # What goes:  Java, Python, BeanShell/JavaScript macros, help, spell dictionaries, galleries, templates,
 #             extensions UI, report builder, wiki publisher, Calc solvers, LibreLogo, Impress remote,
 #             SQL drivers, PDF import, Lotus WordPro, QR codes, online update, SDK, every UI language but fa/en-US.
-#             Base/database connectivity and the extension mechanism (Daftar uses neither).
 # Kept on purpose: BASIC/VBA storage, so docm/xlsm/pptm keep their macros when Daftar saves them.
-# SAFE=1 keeps database connectivity + extensions (those core switches are "work in progress"
-#   upstream; use SAFE=1 if the default fails to build). AGGRESSIVE=1 also drops BASIC (macros may be lost on save).
+# Database connectivity and the extension mechanism are KEPT: their --disable-* switches are
+#   "work in progress" upstream and break the Android link (undefined com_sun_star_comp_dba_*).
+#   NODB=1 tries them anyway. AGGRESSIVE=1 also drops BASIC (macros may be lost on save).
 #
 # Env knobs:
 #   CORE_BRANCH   default distro/collabora/co-26.04
-#   SAFE=1 / AGGRESSIVE=1  see above     LTO=1  link-time optimisation (smaller/faster .so, needs lots of RAM)
+#   NODB=1 / AGGRESSIVE=1  see above     LTO=1  link-time optimisation (smaller/faster .so, needs lots of RAM)
 #   JOBS          default nproc          PRUNE_FONTS=0  keep every bundled font (default keeps only the MS-metric + Arabic-script ones)
 #   GH_TOKEN      if set, uploads the tarball to the repo release "engine-slim" so CI can use it
 set -euo pipefail
@@ -81,12 +81,12 @@ cat > autogen.input <<CONF
 --with-templates=no
 --with-theme=colibre
 CONF
-if [ "${SAFE:-0}" != 1 ]; then
+if [ "${NODB:-0}" = 1 ]; then
   printf '%s\n' --disable-database-connectivity --disable-extensions >> autogen.input
 fi
 if [ "${AGGRESSIVE:-0}" = 1 ]; then echo --disable-scripting >> autogen.input; fi
 if [ "${LTO:-0}" = 1 ]; then echo --enable-lto >> autogen.input; fi
-echo "== configure ($CORE_BRANCH, SAFE=${SAFE:-0}, AGGRESSIVE=${AGGRESSIVE:-0}, LTO=${LTO:-0}, jobs=$JOBS)"; cat autogen.input
+echo "== configure ($CORE_BRANCH, NODB=${NODB:-0}, AGGRESSIVE=${AGGRESSIVE:-0}, LTO=${LTO:-0}, jobs=$JOBS)"; cat autogen.input
 
 ./autogen.sh 2>&1 | tee "$LOG"
 echo "== make (log: $LOG)"; start=$(date +%s)
