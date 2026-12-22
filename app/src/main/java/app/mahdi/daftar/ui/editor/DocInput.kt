@@ -16,6 +16,8 @@ import app.mahdi.daftar.engine.Keys
  * applied incrementally: only the changed tail is retyped.
  */
 class DocInputView(ctx: Context, private val sink: (InputOp) -> Unit) : View(ctx) {
+    private var activeConn: Conn? = null
+
     init { isFocusable = true; isFocusableInTouchMode = true }
 
     override fun onCheckIsTextEditor() = true
@@ -25,14 +27,22 @@ class DocInputView(ctx: Context, private val sink: (InputOp) -> Unit) : View(ctx
             InputType.TYPE_TEXT_FLAG_AUTO_CORRECT
         out.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN or
             EditorInfo.IME_ACTION_NONE
-        return Conn()
+        return Conn().also { activeConn = it }
+    }
+
+    /** Call when the document cursor moves via tap/selection so stale composing text isn't backspaced. */
+    fun resetComposing() {
+        activeConn?.clearComposing()
     }
 
     fun showKeyboard() {
         requestFocus()
-        context.getSystemService(InputMethodManager::class.java)?.showSoftInput(this, 0)
+        post {
+            context.getSystemService(InputMethodManager::class.java)?.showSoftInput(this, 0)
+        }
     }
     fun hideKeyboard() {
+        activeConn?.clearComposing()
         context.getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(windowToken, 0)
     }
 
@@ -58,11 +68,19 @@ class DocInputView(ctx: Context, private val sink: (InputOp) -> Unit) : View(ctx
             KeyEvent.KEYCODE_PAGE_DOWN -> Keys.PAGEDOWN
             else -> 0
         }
-        if (code != 0) { sink(InputOp.Key(code, mods)); return true }
-        if (e.isCtrlPressed) {                       // hardware-keyboard shortcuts → letter + Ctrl
-            val c = Character.toUpperCase(e.getUnicodeChar(0))
-            // awt Key.A = 512 … Key.Z = 537
-            if (c in 'A'.code..'Z'.code) { sink(InputOp.Key(512 + (c - 'A'.code), mods)); return true }
+        if (code != 0) {
+            if (code == Keys.LEFT || code == Keys.RIGHT || code == Keys.UP || code == Keys.DOWN ||
+                code == Keys.HOME || code == Keys.END || code == Keys.ESCAPE) activeConn?.clearComposing()
+            sink(InputOp.Key(code, mods))
+            return true
+        }
+        if (e.isCtrlPressed) {
+            // Use physical keyCode so Ctrl+C/V/Z/S/A work even when the keyboard layout is Persian.
+            if (e.keyCode in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z) {
+                activeConn?.clearComposing()
+                sink(InputOp.Key(512 + (e.keyCode - KeyEvent.KEYCODE_A), mods))
+                return true
+            }
         }
         val ch = e.unicodeChar
         if (ch != 0) { sink(InputOp.Text(String(Character.toChars(ch)))); return true }
@@ -72,12 +90,11 @@ class DocInputView(ctx: Context, private val sink: (InputOp) -> Unit) : View(ctx
     private inner class Conn : BaseInputConnection(this, false) {
         private var composing = ""
 
+        fun clearComposing() { composing = "" }
+
         private fun replaceComposing(new: String) {
-            var common = composing.commonPrefixWith(new).length
-            // Never split a surrogate pair (emoji): back up to the pair's start.
-            if (common > 0 && Character.isHighSurrogate(composing.getOrElse(common - 1) { ' ' })) common--
-            repeat(composing.codePointCount(common, composing.length)) { sink(InputOp.Key(Keys.BACKSPACE)) }
-            val tail = new.substring(common)
+            val (backspaces, tail) = composingDiff(composing, new)
+            repeat(backspaces) { sink(InputOp.Key(Keys.BACKSPACE)) }
             if (tail.isNotEmpty()) sink(InputOp.Text(tail))
             composing = new
         }
@@ -89,13 +106,30 @@ class DocInputView(ctx: Context, private val sink: (InputOp) -> Unit) : View(ctx
             replaceComposing(text.toString()); composing = ""; return true
         }
         override fun finishComposingText(): Boolean { composing = ""; return true }
+        override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
+            if (composing.isNotEmpty()) { replaceComposing(""); return true }
+            repeat(beforeLength.coerceIn(0, 64)) { sink(InputOp.Key(Keys.BACKSPACE)) }
+            repeat(afterLength.coerceIn(0, 64)) { sink(InputOp.Key(Keys.DELETE)) }
+            return true
+        }
         override fun deleteSurroundingText(before: Int, after: Int): Boolean {
             if (composing.isNotEmpty()) { replaceComposing(""); return true }
-            repeat(before.coerceAtMost(64)) { sink(InputOp.Key(Keys.BACKSPACE)) }
-            repeat(after.coerceAtMost(64)) { sink(InputOp.Key(Keys.DELETE)) }
+            // Android passes UTF-16 lengths; clamp reasonably and avoid over-deleting a single surrogate pair.
+            val bs = if (before == 2) 1 else before.coerceIn(0, 64)
+            val del = if (after == 2) 1 else after.coerceIn(0, 64)
+            repeat(bs) { sink(InputOp.Key(Keys.BACKSPACE)) }
+            repeat(del) { sink(InputOp.Key(Keys.DELETE)) }
             return true
         }
         override fun sendKeyEvent(event: KeyEvent): Boolean { handleKey(event); return true }
         override fun performEditorAction(actionCode: Int): Boolean { sink(InputOp.Key(Keys.RETURN)); return true }
     }
+}
+
+/** Computes (backspaces, textToType) to turn [old] composing text into [new] without splitting surrogate pairs. */
+internal fun composingDiff(old: String, new: String): Pair<Int, String> {
+    var common = old.commonPrefixWith(new).length
+    if (common > 0 && Character.isHighSurrogate(old[common - 1])) common--
+    val backspaces = old.codePointCount(common, old.length)
+    return backspaces to new.substring(common)
 }

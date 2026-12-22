@@ -9,6 +9,17 @@ plugins {
 val keystoreProps = Properties().apply {
     rootProject.file("keystore.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
 }
+val storeFilePath = keystoreProps.getProperty("storeFile")?.takeIf { it.isNotBlank() }
+    ?: System.getenv("DAFTAR_STORE_FILE")?.takeIf { it.isNotBlank() }
+val storePwd = keystoreProps.getProperty("storePassword")?.takeIf { it.isNotBlank() }
+    ?: System.getenv("DAFTAR_STORE_PASSWORD")?.takeIf { it.isNotBlank() }
+val keyAliasProp = keystoreProps.getProperty("keyAlias")?.takeIf { it.isNotBlank() }
+    ?: System.getenv("DAFTAR_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+    ?: "daftar"
+val keyPwd = keystoreProps.getProperty("keyPassword")?.takeIf { it.isNotBlank() }
+    ?: System.getenv("DAFTAR_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+    ?: storePwd
+val hasReleaseSigning = storeFilePath != null && storePwd != null && keyPwd != null && file(storeFilePath).isFile
 
 android {
     namespace = "app.mahdi.daftar"
@@ -23,11 +34,11 @@ android {
     }
     signingConfigs {
         create("release") {
-            if (keystoreProps.isNotEmpty()) {
-                storeFile = file(keystoreProps.getProperty("storeFile"))
-                storePassword = keystoreProps.getProperty("storePassword")
-                keyAlias = keystoreProps.getProperty("keyAlias")
-                keyPassword = keystoreProps.getProperty("keyPassword")
+            if (hasReleaseSigning) {
+                storeFile = file(storeFilePath!!)
+                storePassword = storePwd
+                keyAlias = keyAliasProp
+                keyPassword = keyPwd
             }
         }
     }
@@ -36,10 +47,9 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            // CI writes keystore.properties from the DAFTAR_KEYSTORE_* secrets (the app's permanent key, so
-            // updates install over earlier releases). Without it the APK is debug-signed: installable, but it
-            // cannot update a release-key install (uninstall first).
-            signingConfig = signingConfigs.getByName(if (keystoreProps.isNotEmpty()) "release" else "debug")
+            // CI passes DAFTAR_KEYSTORE_BASE64 / DAFTAR_STORE_PASSWORD (permanent key). Without it
+            // debug signing is used for local builds; release tag builds in CI fail explicitly.
+            signingConfig = signingConfigs.getByName(if (hasReleaseSigning) "release" else "debug")
         }
     }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }

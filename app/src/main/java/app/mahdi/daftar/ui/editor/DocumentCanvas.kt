@@ -13,7 +13,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
@@ -35,7 +34,7 @@ import kotlin.math.roundToInt
  * Coordinates: document = twips; screen px = twips * scale - offset.
  */
 @Composable
-fun DocumentCanvas(vm: EditorViewModel, onUserTap: () -> Unit, modifier: Modifier = Modifier) {
+fun DocumentCanvas(vm: EditorViewModel, onUserTap: () -> Unit, onCursorMoved: () -> Unit = {}, modifier: Modifier = Modifier) {
     val density = LocalDensity.current
     var vp by remember { mutableStateOf(IntSize.Zero) }
     var zoom by remember { mutableFloatStateOf(1f) }
@@ -45,55 +44,68 @@ fun DocumentCanvas(vm: EditorViewModel, onUserTap: () -> Unit, modifier: Modifie
     val bg = MaterialTheme.colorScheme.surfaceVariant
 
     // Base scale: fit width for pages/slides, real 100% size for spreadsheets.
-    val base by remember(vm.docW, vm.docH, vp, vm.kind) {
+    val base by remember(vm.docW, vm.docH, vp, vm.kind, density.density) {
         derivedStateOf {
-            if (vp.width == 0) 0.05 else when (vm.kind) {
+            if (vp.width == 0 || vp.height == 0 || vm.docW <= 0 || vm.docH <= 0) 0.05 else when (vm.kind) {
                 DocKind.SPREADSHEET -> density.density * 160.0 / 1440.0 * 0.8
                 DocKind.PRESENTATION, DocKind.DRAWING ->
-                    minOf(vp.width * 0.96 / vm.docW, vp.height * 0.96 / vm.docH)
-                else -> vp.width * 0.97 / vm.docW
+                    minOf(vp.width * 0.96 / vm.docW, vp.height * 0.96 / vm.docH).coerceAtLeast(0.001)
+                else -> (vp.width * 0.97 / vm.docW).coerceAtLeast(0.001)
             }
         }
     }
     // Read through a function: gesture lambdas outlive this composition.
-    fun sc() = base * zoom
+    fun sc() = (base * zoom).coerceAtLeast(0.001)
 
     fun clampOffset(o: Offset): Offset {
+        if (vp.width == 0 || vp.height == 0) return o
         val dw = vm.docW * sc(); val dh = vm.docH * sc()
         val x = if (dw <= vp.width) ((dw - vp.width) / 2).toFloat() else o.x.coerceIn(0f, (dw - vp.width).toFloat())
         val y = if (dh <= vp.height) ((dh - vp.height) / 2).toFloat() else o.y.coerceIn(0f, (dh - vp.height).toFloat())
         return Offset(x, y)
     }
-    // New part / new document: reset the view.
-    LaunchedEffect(vm.part, vm.docW, vm.kind) { zoom = 1f; off = Offset.Zero; off = clampOffset(off) }
+    // Only reset zoom/scroll when switching part or document kind, not on every docW edit growth.
+    LaunchedEffect(vm.part, vm.kind) { zoom = 1f; off = clampOffset(Offset.Zero) }
+    // Re-clamp when viewport resizes (rotation / keyboard opening).
+    LaunchedEffect(vp, vm.docW, vm.docH) { if (vp.width > 0 && vp.height > 0) off = clampOffset(off) }
 
     fun toTwips(p: Offset) = Pair(((p.x + off.x) / sc()).toLong(), ((p.y + off.y) / sc()).toLong())
     fun toPx(r: TwipRect) = Pair(Offset((r.x * sc() - off.x).toFloat(), (r.y * sc() - off.y).toFloat()),
         Size((r.w * sc()).toFloat(), (r.h * sc()).toFloat()))
+
+    val onUserTapState by rememberUpdatedState(onUserTap)
+    val onCursorMovedState by rememberUpdatedState(onCursorMoved)
 
     Box(modifier.fillMaxSize().background(bg).onSizeChanged { vp = it }
         .pointerInput(vm.part) {
             detectTransformGestures { centroid, pan, gZoom, _ ->
                 val old = sc()
                 zoom = (zoom * gZoom).coerceIn(if (vm.kind == DocKind.SPREADSHEET) 0.3f else 0.5f, 8f)
-                val k = (base * zoom / old).toFloat()
+                val k = (sc() / old).toFloat()
                 off = clampOffset((off + centroid) * k - centroid - pan)
             }
         }
         .pointerInput(vm.part, vm.editing) {
             detectTapGestures(
                 onTap = { p ->
-                    onUserTap()
+                    onCursorMovedState()
+                    onUserTapState()
                     val (x, y) = toTwips(p); vm.tap(x, y, 1)
                 },
-                onDoubleTap = { p -> val (x, y) = toTwips(p); vm.tap(x, y, 2) },
-                onLongPress = { p -> val (x, y) = toTwips(p); vm.tap(x, y, 2) }
+                onDoubleTap = { p ->
+                    onCursorMovedState()
+                    val (x, y) = toTwips(p); vm.tap(x, y, 2)
+                },
+                onLongPress = { p ->
+                    onCursorMovedState()
+                    val (x, y) = toTwips(p); vm.tap(x, y, 2)
+                }
             )
         }
     ) {
         Canvas(Modifier.fillMaxSize()) {
             vm.tilesVersion   // state read in draw → redraw when tiles land
-            if (vp.width == 0) return@Canvas
+            if (vp.width == 0 || vp.height == 0) return@Canvas
             // page
             val (pageOff, pageSize) = toPx(TwipRect(0, 0, vm.docW, vm.docH))
             drawRect(Color.Black.copy(alpha = 0.10f), pageOff + Offset(0f, 3.dp.toPx()), pageSize)
@@ -103,17 +115,19 @@ fun DocumentCanvas(vm: EditorViewModel, onUserTap: () -> Unit, modifier: Modifie
             vm.visibleLevel = level
             val tw = EditorViewModel.tileTwips(level).toDouble()
             val tilePx = (tw * sc()).toFloat()
-            if (tilePx < 1f) return@Canvas
+            if (tilePx < 1f || tw < 1.0) return@Canvas
+            val maxCol = (((vm.docW - 1).coerceAtLeast(0)) / tw).toInt()
+            val maxRow = (((vm.docH - 1).coerceAtLeast(0)) / tw).toInt()
             val c0 = floor(off.x / tilePx).toInt().coerceAtLeast(0)
             val r0 = floor(off.y / tilePx).toInt().coerceAtLeast(0)
-            val c1 = minOf(((off.x + size.width) / tilePx).toInt(), (vm.docW / tw).toInt())
-            val r1 = minOf(((off.y + size.height) / tilePx).toInt(), (vm.docH / tw).toInt())
+            val c1 = minOf(((off.x + size.width) / tilePx).toInt(), maxCol)
+            val r1 = minOf(((off.y + size.height) / tilePx).toInt(), maxRow)
             for (r in r0..r1) for (c in c0..c1) {
                 val key = TileKey(vm.part, level, c, r)
-                val bmp = vm.tile(key)
+                val img = vm.tileImage(key)
                 vm.requestTile(key)              // no-op for fresh tiles; re-renders stale ones
-                if (bmp == null) continue
-                drawImage(bmp.asImageBitmap(),
+                if (img == null) continue
+                drawImage(img,
                     dstOffset = IO((c * tilePx - off.x).roundToInt(), (r * tilePx - off.y).roundToInt()),
                     dstSize = IntSize(tilePx.roundToInt() + 1, tilePx.roundToInt() + 1))
             }
@@ -125,12 +139,19 @@ fun DocumentCanvas(vm: EditorViewModel, onUserTap: () -> Unit, modifier: Modifie
                 drawRect(accent, o, Size(maxOf(2.dp.toPx(), s.width), s.height))
             }
         }
-        // Selection handles (draggable): start of first rect, end of last rect.
+        // Selection handles (draggable): RTL paragraphs use right edge for start, left edge for end.
         if (vm.selection.isNotEmpty()) {
+            val isRtl = vm.isParaRtl
             val first = vm.selection.first(); val last = vm.selection.last()
-            Handle(toPx(first).first + Offset(0f, toPx(first).second.height), onMove = { p ->
+            val (firstOff, firstSize) = toPx(first)
+            val (lastOff, lastSize) = toPx(last)
+            val startAt = firstOff + Offset(if (isRtl) firstSize.width else 0f, firstSize.height)
+            val endAt = lastOff + Offset(if (isRtl) 0f else lastSize.width, lastSize.height)
+            Handle(startAt, onMove = { p ->
+                onCursorMovedState()
                 val (x, y) = toTwips(p); vm.moveHandle(true, x, y) })
-            Handle(toPx(last).first + Offset(toPx(last).second.width, toPx(last).second.height), onMove = { p ->
+            Handle(endAt, onMove = { p ->
+                onCursorMovedState()
                 val (x, y) = toTwips(p); vm.moveHandle(false, x, y) })
         }
     }
@@ -139,16 +160,27 @@ fun DocumentCanvas(vm: EditorViewModel, onUserTap: () -> Unit, modifier: Modifie
 @Composable
 private fun Handle(at: Offset, onMove: (Offset) -> Unit) {
     val d = LocalDensity.current
-    val r = with(d) { 11.dp.toPx() }
+    val touchHalf = with(d) { 24.dp.toPx() }
+    val knobR = with(d) { 10.dp.toPx() }
     var pos by remember { mutableStateOf(at) }
-    LaunchedEffect(at) { pos = at }
+    var dragging by remember { mutableStateOf(false) }
+    val onMoveState by rememberUpdatedState(onMove)
+    LaunchedEffect(at, dragging) { if (!dragging) pos = at }
     Box(Modifier
-        .offset { IntOffset((pos.x - r).roundToInt(), pos.y.roundToInt()) }
-        .size(22.dp)
-        .background(MaterialTheme.colorScheme.primary, CircleShape)
+        .offset { IntOffset((pos.x - touchHalf).roundToInt(), (pos.y - touchHalf + knobR).roundToInt()) }
+        .size(48.dp)
         .pointerInput(Unit) {
-            detectDragGestures { change, drag ->
-                change.consume(); pos += drag; onMove(Offset(pos.x, pos.y - r))
+            detectDragGestures(
+                onDragStart = { dragging = true },
+                onDragEnd = { dragging = false },
+                onDragCancel = { dragging = false }
+            ) { change, drag ->
+                change.consume()
+                pos += drag
+                onMoveState(Offset(pos.x, pos.y - knobR))
             }
-        })
+        },
+        contentAlignment = androidx.compose.ui.Alignment.Center) {
+        Box(Modifier.size(20.dp).background(MaterialTheme.colorScheme.primary, CircleShape))
+    }
 }

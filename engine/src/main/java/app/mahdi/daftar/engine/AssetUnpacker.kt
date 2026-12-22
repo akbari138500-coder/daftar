@@ -39,17 +39,27 @@ internal object AssetUnpacker {
         val files = ArrayList<String>()
         collect(am, ROOT, files)
         if (files.isEmpty()) throw EngineException("فایل‌های موتور در برنامه پیدا نشد (assets/unpack خالی است).")
+        cleanPartFiles(dataDir)
+        checkFreeSpace(dataDir)
         val buf = ByteArray(256 * 1024)
         files.forEachIndexed { i, asset ->
             val out = File(dataDir, asset.removePrefix("$ROOT/"))
             out.parentFile?.mkdirs()
             val tmp = File(out.parentFile, out.name + ".part")
-            am.open(asset, AssetManager.ACCESS_STREAMING).use { input ->
-                tmp.outputStream().use { o ->
-                    while (true) { val n = input.read(buf); if (n < 0) break; o.write(buf, 0, n) }
+            try {
+                am.open(asset, AssetManager.ACCESS_STREAMING).use { input ->
+                    tmp.outputStream().use { o ->
+                        while (true) { val n = input.read(buf); if (n < 0) break; o.write(buf, 0, n) }
+                    }
                 }
+                if (!tmp.renameTo(out)) {
+                    out.delete()
+                    if (!tmp.renameTo(out)) throw EngineException("نوشتن فایل‌های موتور ناموفق بود.")
+                }
+            } catch (t: Throwable) {
+                tmp.delete()
+                throw t
             }
-            if (!tmp.renameTo(out)) { out.delete(); if (!tmp.renameTo(out)) throw EngineException("نوشتن فایل‌های موتور ناموفق بود.") }
             progress(i + 1, files.size)
         }
         patchFontsConf(ctx, dataDir, log)
@@ -58,6 +68,18 @@ internal object AssetUnpacker {
         File(dataDir, "cache").mkdirs()          // sofficerc: HOME=$APP_DATA_DIR/cache
         stamp.writeText(want)
         log("unpack: ${files.size} files done")
+    }
+
+    private fun cleanPartFiles(dir: File) {
+        runCatching {
+            dir.walkTopDown().filter { it.isFile && it.name.endsWith(".part") }.forEach { it.delete() }
+        }
+    }
+
+    private fun checkFreeSpace(dir: File) {
+        val minBytes = 40L * 1024 * 1024
+        val usable = runCatching { dir.mkdirs(); android.os.StatFs(dir.absolutePath).availableBytes }.getOrDefault(Long.MAX_VALUE)
+        if (usable < minBytes) throw EngineException("حافظه داخلی برای راه‌اندازی موتور کافی نیست (حداقل ۴۰ مگابایت لازم است).")
     }
 
     private fun collect(am: AssetManager, path: String, out: MutableList<String>) {
@@ -70,6 +92,13 @@ internal object AssetUnpacker {
         children.forEach { collect(am, "$path/$it", out) }
     }
 
+    private fun escapeXml(s: String): String = s
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&apos;")
+
     /** Upstream fonts.conf hardcodes /data/data/org.documentfoundation.libreoffice/fontconfig as
      *  the cache dir (another app's sandbox). Point it at ours and add our user fonts dir. */
     private fun patchFontsConf(ctx: Context, dataDir: File, log: (String) -> Unit) {
@@ -77,12 +106,30 @@ internal object AssetUnpacker {
         if (!f.isFile) return
         val cache = File(ctx.cacheDir, "fontconfig").apply { mkdirs() }
         val userFonts = File(dataDir, "user/fonts")
+        val cacheXml = escapeXml(cache.absolutePath)
+        val userFontsXml = escapeXml(userFonts.absolutePath)
         var s = f.readText()
-        s = s.replace(Regex("<cachedir>[^<]*</cachedir>"), "<cachedir>${cache.absolutePath}</cachedir>")
-        if (!s.contains(userFonts.absolutePath))
-            s = s.replace("<dir>/system/fonts</dir>", "<dir>/system/fonts</dir>\n\t<dir>${userFonts.absolutePath}</dir>")
+        var cachePatched = false
+        val cacheRegex = Regex("<cachedir>[^<]*</cachedir>")
+        if (cacheRegex.containsMatchIn(s)) {
+            s = s.replace(cacheRegex, "<cachedir>$cacheXml</cachedir>")
+            cachePatched = true
+        } else if (s.contains("</fontconfig>")) {
+            s = s.replace("</fontconfig>", "\t<cachedir>$cacheXml</cachedir>\n</fontconfig>")
+            cachePatched = true
+        }
+        var fontsAdded = s.contains(userFontsXml)
+        if (!fontsAdded) {
+            if (s.contains("<dir>/system/fonts</dir>")) {
+                s = s.replace("<dir>/system/fonts</dir>", "<dir>/system/fonts</dir>\n\t<dir>$userFontsXml</dir>")
+                fontsAdded = true
+            } else if (s.contains("</fontconfig>")) {
+                s = s.replace("</fontconfig>", "\t<dir>$userFontsXml</dir>\n</fontconfig>")
+                fontsAdded = true
+            }
+        }
         f.writeText(s)
-        log("unpack: fonts.conf patched (cache=$cache)")
+        log("unpack: fonts.conf updated (cachePatched=$cachePatched, userFontsAdded=$fontsAdded)")
     }
 
     private fun stampValue(ctx: Context): String {

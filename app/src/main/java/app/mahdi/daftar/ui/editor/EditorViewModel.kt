@@ -1,6 +1,7 @@
 package app.mahdi.daftar.ui.editor
 
 import android.app.Application
+import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.util.LruCache
@@ -8,6 +9,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.mahdi.daftar.DaftarApp
@@ -21,18 +24,23 @@ import app.mahdi.daftar.media.PresentationMedia
 import app.mahdi.daftar.media.SlideMedia
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import java.io.File
 import java.util.Collections
 
-/** Keyboard/IME operations, applied strictly in order. */
+/** Keyboard/IME/formula operations, applied strictly in order. */
 sealed interface InputOp {
     data class Text(val s: String) : InputOp
     data class Key(val code: Int, val mods: Int = 0) : InputOp
+    data class Uno(val command: String, val args: JSONObject? = null) : InputOp
 }
 
 /** A rendered tile: [level] is the power-of-√2 zoom bucket it was drawn at. */
 data class TileKey(val part: Int, val level: Int, val col: Int, val row: Int)
+
+private class CachedTile(val bitmap: Bitmap, val image: ImageBitmap)
 
 class EditorViewModel(app: Application) : AndroidViewModel(app) {
     private val repo = (app as DaftarApp).documents
@@ -57,6 +65,11 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     var showingSlides by mutableStateOf(false)
     /** Set when a save needs a destination; the screen launches CreateDocument. */
     var pendingSaveAs by mutableStateOf<String?>(null)
+    var pendingHyperlink by mutableStateOf<String?>(null)
+    var isParaRtl by mutableStateOf(true); private set
+    var displayTitle by mutableStateOf(""); private set
+    private var unsaved by mutableStateOf(false)
+    private val saveMutex = Mutex()
 
     sealed interface Phase {
         data object Loading : Phase
@@ -68,9 +81,10 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     private val localDoc get() = (phase as? Phase.Ready)?.doc
     val kind get() = session?.kind ?: DocKind.OTHER
     val states get() = session?.states
+    val localExt get() = saveTarget?.second ?: localDoc?.ext.orEmpty()
 
     /** Two ExoPlayers are only worth creating for presentations: built on first use. */
-    private val mediaLazy = lazy { MediaController(app) }
+    private val mediaLazy = lazy { MediaController(app) { err -> message = err } }
     val media by mediaLazy
 
     /** Where «ذخیره» writes after a «ذخیره به‌عنوان» (blank or read-only sources). */
@@ -83,7 +97,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 val doc = if (blank != null) repo.createBlank(blank) else repo.import(uri!!)
-                val s = OfficeEngine.open(doc.file)
+                val s = OfficeEngine.open(doc.file, doc.displayName)
+                displayTitle = doc.displayName
                 phase = Phase.Ready(s, doc)
                 editing = blank != null
                 collect(s)
@@ -98,22 +113,38 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { for (op in input) applyInput(op) }
     }
 
-    private fun collect(s: DocSession) = viewModelScope.launch {
-        s.events.collect { e ->
-            when (e) {
-                is DocEvent.Invalidate -> invalidate(e.rect, e.part)
-                is DocEvent.Cursor -> cursor = e.rect
-                is DocEvent.CursorVisible -> cursorVisible = e.visible
-                is DocEvent.Selection -> selection = e.rects
-                is DocEvent.CellCursor -> cellCursor = e.rect
-                is DocEvent.Formula -> formula = e.text
-                // Part switches made for thumbnails can be reported late: trust the core's current part.
-                is DocEvent.PartChanged -> { val real = runCatching { s.part() }.getOrNull()
-                    if (real != null && real != part) { part = real; refreshSize() } }
-                DocEvent.SizeChanged -> { refreshSize(); refreshParts() }
-                DocEvent.SearchNotFound -> message = "چیزی پیدا نشد."
-                is DocEvent.Hyperlink -> message = "پیوند: ${e.url}"
-                is DocEvent.Error -> if (e.message.isNotBlank()) message = e.message
+    private fun collect(s: DocSession) {
+        viewModelScope.launch {
+            s.events.collect { e ->
+                when (e) {
+                    is DocEvent.Invalidate -> invalidate(e.rect, e.part)
+                    is DocEvent.Cursor -> cursor = e.rect
+                    is DocEvent.CursorVisible -> cursorVisible = e.visible
+                    is DocEvent.Selection -> selection = e.rects
+                    is DocEvent.CellCursor -> cellCursor = e.rect
+                    is DocEvent.Formula -> formula = e.text
+                    // Part switches made for thumbnails can be reported late: trust the core's current part.
+                    is DocEvent.PartChanged -> {
+                        val real = runCatching { s.part() }.getOrNull()
+                        if (real != null && real != part) { part = real; refreshSize() }
+                    }
+                    DocEvent.SizeChanged -> { refreshSize(); refreshParts() }
+                    DocEvent.SearchNotFound -> message = "چیزی پیدا نشد."
+                    is DocEvent.Hyperlink -> if (e.url.isNotBlank()) pendingHyperlink = e.url
+                    is DocEvent.Error -> if (e.message.isNotBlank()) message = e.message
+                }
+            }
+        }
+        viewModelScope.launch {
+            s.states.collect { map ->
+                map[".uno:ParaRightToLeft"]?.let { rtl ->
+                    if (rtl.equals("true", ignoreCase = true)) isParaRtl = true
+                    else if (map[".uno:ParaLeftToRight"]?.equals("true", ignoreCase = true) == true) isParaRtl = false
+                }
+                map[".uno:ModifiedStatus"]?.let { mod ->
+                    if (mod.equals("true", ignoreCase = true)) unsaved = true
+                    else if (session?.modified == false) unsaved = false
+                }
             }
         }
     }
@@ -132,8 +163,13 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         val dir = File(getApplication<Application>().cacheDir, "media/${doc.file.parentFile?.name}")
         val pkg = if (Formats.isOoxmlPresentation(doc.ext)) doc.file else withContext(Dispatchers.IO) {
             // .ppt/.pps/.odp: let the core export a pptx copy, which carries the sounds.
-            File(dir, "index.pptx").also { dir.mkdirs(); s.saveAs(it, "pptx") }
-        }
+            runCatching {
+                File(dir, "index.pptx").also {
+                    dir.mkdirs()
+                    s.saveAs(it, "pptx")
+                }
+            }.getOrNull()
+        } ?: return
         slideMedia = withContext(Dispatchers.IO) { PresentationMedia.index(pkg, dir) }
         onSlideVisible(part, autoStart = false)
     }
@@ -144,6 +180,10 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         media.onSlideShown(items, autoStart)
     }
 
+    fun onAppStopped() {
+        if (mediaLazy.isInitialized()) media.pauseAll()
+    }
+
     /** The screen is visible again: take back the core's single document-callback slot. */
     fun onShown() = viewModelScope.launch {
         val s = session ?: return@launch
@@ -152,20 +192,21 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // ------------------------------------------------------------------ tiles
-    private val maxKb = (Runtime.getRuntime().maxMemory() / 1024 / 5).toInt()
-    private val tiles = object : LruCache<TileKey, Bitmap>(maxKb) {
-        override fun sizeOf(key: TileKey, value: Bitmap) = value.byteCount / 1024
+    private val maxKb = (Runtime.getRuntime().maxMemory() / 1024 / 5).toInt().coerceAtLeast(8 * 1024)
+    private val tiles = object : LruCache<TileKey, CachedTile>(maxKb) {
+        override fun sizeOf(key: TileKey, value: CachedTile) = (value.bitmap.byteCount / 1024).coerceAtLeast(1)
     }
     private val inFlight = Collections.synchronizedSet(HashSet<TileKey>())
     /** Tiles whose content changed: still drawn (no flicker) but re-rendered. key → invalidation generation. */
     private val stale = java.util.concurrent.ConcurrentHashMap<TileKey, Int>()
     private val generation = java.util.concurrent.atomic.AtomicInteger()
+    private val clearGeneration = java.util.concurrent.atomic.AtomicInteger()
     private val renderScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     @Volatile private var lastZoomLevel = Int.MIN_VALUE
     /** Zoom level the canvas currently draws; queued tiles of other levels are skipped. */
     @Volatile var visibleLevel = Int.MIN_VALUE
 
-    fun tile(key: TileKey): Bitmap? = tiles.get(key)
+    fun tileImage(key: TileKey): ImageBitmap? = tiles.get(key)?.image
 
     /** Requests a tile (or a fresh copy of a stale one); recomposes via [tilesVersion] when it lands. */
     fun requestTile(key: TileKey) {
@@ -173,15 +214,21 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         if (tiles.get(key) != null && !stale.containsKey(key)) return
         if (!inFlight.add(key)) return
         val startGen = generation.get()
+        val startClear = clearGeneration.get()
         renderScope.launch {
             try {
-                if (key.part != part || (visibleLevel != Int.MIN_VALUE && key.level != visibleLevel)) return@launch
+                if (clearGeneration.get() != startClear || key.part != part ||
+                    (visibleLevel != Int.MIN_VALUE && key.level != visibleLevel)) return@launch
                 val tw = tileTwips(key.level)
                 if (key.level != lastZoomLevel && kind == DocKind.SPREADSHEET) {
                     lastZoomLevel = key.level; s.setZoom(TILE_PX, tw.toInt())
                 }
-                val bmp = s.renderTile(TILE_PX, TwipRect(key.col * tw, key.row * tw, tw, tw))
-                tiles.put(key, bmp)
+                val bmp = s.renderTile(TILE_PX, TwipRect(key.col * tw, key.row * tw, tw, tw)) {
+                    clearGeneration.get() == startClear && key.part == part &&
+                        (visibleLevel == Int.MIN_VALUE || key.level == visibleLevel)
+                } ?: return@launch
+                if (clearGeneration.get() != startClear || key.part != part) return@launch
+                tiles.put(key, CachedTile(bmp, bmp.asImageBitmap()))
                 // Only clear the stale mark if nothing invalidated this tile after we started.
                 stale[key]?.let { g -> if (g <= startGen) stale.remove(key, g) }
                 withContext(Dispatchers.Main) { tilesVersion++ }
@@ -208,27 +255,36 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         }
         tilesVersion++
     }
-    private fun clearTiles() { generation.incrementAndGet(); stale.clear(); tiles.evictAll(); tilesVersion++ }
+    private fun clearTiles() {
+        clearGeneration.incrementAndGet()
+        generation.incrementAndGet()
+        stale.clear()
+        tiles.evictAll()
+        tilesVersion++
+    }
 
     // ------------------------------------------------------------------ thumbnails
-    private val thumbs = java.util.concurrent.ConcurrentHashMap<Int, Bitmap>()
+    private val thumbMaxKb = minOf((Runtime.getRuntime().maxMemory() / 1024 / 16).toInt(), 24 * 1024).coerceAtLeast(2 * 1024)
+    private val thumbs = object : LruCache<Int, Bitmap>(thumbMaxKb) {
+        override fun sizeOf(key: Int, value: Bitmap) = (value.byteCount / 1024).coerceAtLeast(1)
+    }
     private val dirtyThumbs = Collections.synchronizedSet(HashSet<Int>())
     var thumbsVersion by mutableIntStateOf(0); private set
     private var thumbJob: Job? = null
     private var pendingFullInvalidate = false
 
-    fun cachedThumbnail(i: Int): Bitmap? = thumbs[i]
+    fun cachedThumbnail(i: Int): Bitmap? = thumbs.get(i)
 
     /** Renders missing/dirty thumbnails, at most one pass at a time. */
     fun requestThumbnails(indices: Collection<Int>, w: Int) {
         if (thumbJob?.isActive == true) return
-        val todo = indices.filter { thumbs[it] == null || it in dirtyThumbs }
+        val todo = indices.filter { thumbs.get(it) == null || it in dirtyThumbs }
         if (todo.isEmpty()) return
         thumbJob = viewModelScope.launch {
             for (i in todo) {
                 dirtyThumbs.remove(i)
                 val b = thumbnail(i, w) ?: continue
-                thumbs[i] = b; thumbsVersion++
+                thumbs.put(i, b); thumbsVersion++
             }
         }.also { job ->
             job.invokeOnCompletion {
@@ -241,6 +297,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
      *  rendering a thumbnail switches parts, which itself invalidates). */
     private var editDebounce: Job? = null
     private fun markEdited() {
+        unsaved = true
         if (kind != DocKind.PRESENTATION) return
         editDebounce?.cancel()
         editDebounce = viewModelScope.launch { delay(1500); dirtyThumbs.add(part); thumbsVersion++ }
@@ -251,20 +308,25 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     fun send(op: InputOp) { input.trySend(op) }
     private suspend fun applyInput(op: InputOp) {
         val s = session ?: return
-        markEdited()
         when (op) {
-            is InputOp.Text -> s.typeText(op.s)
-            is InputOp.Key -> s.pressKey(op.code, op.mods)
+            is InputOp.Text -> { markEdited(); s.typeText(op.s) }
+            is InputOp.Key -> {
+                if (op.code !in READ_ONLY_KEYS) markEdited()
+                s.pressKey(op.code, op.mods)
+            }
+            is InputOp.Uno -> {
+                if (op.command !in READ_ONLY_COMMANDS) markEdited()
+                s.uno(op.command, op.args)
+            }
         }
     }
 
     fun tap(x: Long, y: Long, count: Int = 1) = viewModelScope.launch { session?.tap(x, y, count) }
     fun moveHandle(start: Boolean, x: Long, y: Long) = viewModelScope.launch { session?.setSelectionHandle(start, x, y) }
 
-    fun uno(cmd: String, args: JSONObject? = null) = viewModelScope.launch {
+    fun uno(cmd: String, args: JSONObject? = null) {
         if (!editing && cmd !in READ_ONLY_COMMANDS) editing = true
-        if (cmd !in READ_ONLY_COMMANDS) markEdited()
-        session?.uno(cmd, args)
+        send(InputOp.Uno(cmd, args))
     }
 
     fun selectPart(i: Int) = viewModelScope.launch {
@@ -281,101 +343,175 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         s.renderPart(w, h)
     }.getOrNull()
 
-    fun commitFormula(text: String) = viewModelScope.launch {
-        val s = session ?: return@launch
-        s.pressKey(Keys.ESCAPE)                 // leave any half-typed cell edit
-        s.uno(".uno:Delete")                     // clear the cell, then type the new content
-        s.typeText(text); s.pressKey(Keys.RETURN)
+    fun commitFormula(text: String) {
+        // Routed through the ordered input channel so formula edits never interleave with keystrokes.
+        send(InputOp.Key(Keys.ESCAPE))
+        send(InputOp.Uno(".uno:Delete"))
+        if (text.isNotEmpty()) send(InputOp.Text(text))
+        send(InputOp.Key(Keys.RETURN))
     }
 
     fun search(text: String, backwards: Boolean) = uno(".uno:ExecuteSearch", Uno.search(text, backwards))
     fun replaceAll(find: String, with: String) = uno(".uno:ExecuteSearch", Uno.replaceAll(find, with))
     fun insertImage(file: File) = uno(".uno:InsertGraphic", Uno.args("FileName" to OfficeEngine.fileUrl(file)))
 
-    suspend fun copySelection(): String = session?.selectedText().orEmpty()
-    fun paste(text: String) = viewModelScope.launch { session?.paste(text) }
+    suspend fun copySelection(): String = runCatching { session?.selectedText().orEmpty() }.getOrDefault("")
+    fun paste(text: String) = viewModelScope.launch {
+        if (text.isEmpty()) return@launch
+        markEdited()
+        session?.paste(text)
+    }
 
     // ------------------------------------------------------------------ saving
-    val isModified get() = session?.modified == true
+    val isModified get() = unsaved || session?.modified == true
 
     /** «ذخیره»: in place when we can, otherwise ask for a destination. */
     fun save() = viewModelScope.launch { saveNow() }
 
     /** Saves and reports whether the document is now safely stored (false: failed or needs a destination). */
-    suspend fun saveNow(): Boolean {
-        val s = session ?: return false; val d = localDoc ?: return false
+    suspend fun saveNow(): Boolean = saveMutex.withLock {
+        val s = session ?: return@withLock false
+        val d = localDoc ?: return@withLock false
         busy = "در حال ذخیره…"
         try {
             val target = saveTarget
             when {
-                target != null -> exportTo(s, target.first, target.second)
+                target != null -> {
+                    exportTo(s, target.first, target.second)
+                    s.markSaved()
+                    unsaved = false
+                }
                 d.source != null && d.writable -> {
                     if (!s.save()) throw DocException("ذخیره ناموفق بود.")
-                    repo.writeBack(d)
+                    try {
+                        repo.writeBack(d)
+                        unsaved = false
+                    } catch (e: DocException) {
+                        // Crucial: local copy saved, but SAF write-back failed — keep dirty flag set!
+                        s.markModified()
+                        unsaved = true
+                        throw e
+                    }
                 }
-                else -> { pendingSaveAs = defaultExt(d); return false }
+                else -> {
+                    pendingSaveAs = defaultExt(d)
+                    return@withLock false
+                }
             }
             message = "ذخیره شد ✓"
-            return true
-        } catch (e: CancellationException) { throw e
-        } catch (e: DocException) { message = e.faMessage
-        } catch (e: Throwable) { message = "ذخیره ناموفق بود." }
-        finally { busy = null }
-        return false
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: DocException) {
+            message = e.faMessage
+            false
+        } catch (e: Throwable) {
+            message = "ذخیره ناموفق بود."
+            false
+        } finally {
+            busy = null
+        }
     }
 
     fun saveAs(target: Uri, ext: String, remember: Boolean = true) = viewModelScope.launch {
-        val s = session ?: return@launch
-        busy = "در حال ذخیره…"
-        try {
-            exportTo(s, target, ext)
-            if (remember && ext != "pdf") saveTarget = target to ext
-            message = "ذخیره شد ✓"
-        } catch (e: CancellationException) { throw e
-        } catch (e: Throwable) { message = (e as? DocException)?.faMessage ?: "ذخیره ناموفق بود." }
-        finally { busy = null }
+        saveMutex.withLock {
+            val s = session ?: return@withLock
+            busy = "در حال ذخیره…"
+            try {
+                exportTo(s, target, ext)
+                if (remember && ext != "pdf") {
+                    saveTarget = target to ext
+                    s.markSaved()
+                    unsaved = false
+                    runCatching {
+                        getApplication<Application>().contentResolver.takePersistableUriPermission(
+                            target, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                        )
+                    }
+                    val newName = repo.displayName(target)
+                    displayTitle = newName
+                    recents.touch(RecentDoc(target.toString(), newName, ext, System.currentTimeMillis()))
+                }
+                message = "ذخیره شد ✓"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                message = (e as? DocException)?.faMessage ?: "ذخیره ناموفق بود."
+            } finally {
+                busy = null
+            }
+        }
     }
 
     private suspend fun exportTo(s: DocSession, target: Uri, ext: String) {
-        val tmp = File(repo.exportDir(), "out.$ext").apply { delete() }
-        s.saveAs(tmp, ext)
-        if (!tmp.exists() || tmp.length() == 0L) throw DocException("ساخت فایل $ext ناموفق بود.")
-        repo.copyTo(tmp, target)
+        val dir = repo.exportDir()
+        val tmp = File.createTempFile("out_", ".$ext", dir)
+        try {
+            s.saveAs(tmp, ext)
+            if (!tmp.exists() || tmp.length() == 0L) throw DocException("ساخت فایل $ext ناموفق بود.")
+            repo.copyTo(tmp, target)
+        } finally {
+            tmp.delete()
+        }
     }
 
     /** Exports to cache for sharing (PDF or a copy in the original format). */
     suspend fun exportForShare(ext: String): File? {
-        val s = session ?: return null; val d = localDoc ?: return null
+        val s = session ?: return null
+        val d = localDoc ?: return null
+        val safeBase = displayTitle.substringBeforeLast('.').ifBlank { "document" }
+            .replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001F]"), "_")
         busy = "در حال آماده‌سازی…"
         return try {
-            val out = File(repo.exportDir(), d.displayName.substringBeforeLast('.') + "." + ext).apply { delete() }
-            if (ext == d.ext && s.save()) d.file.copyTo(out, overwrite = true) else s.saveAs(out, ext)
+            val out = File(repo.exportDir(), "$safeBase.$ext").apply { delete() }
+            if (ext == d.ext) {
+                // Exporting a copy does NOT write back to the original SAF file: preserve dirty flag!
+                val wasModified = isModified
+                if (s.save()) {
+                    d.file.copyTo(out, overwrite = true)
+                    if (wasModified) {
+                        s.markModified()
+                        unsaved = true
+                    }
+                }
+            } else {
+                s.saveAs(out, ext)
+            }
             out.takeIf { it.exists() && it.length() > 0 }
         } catch (_: Throwable) { null } finally { busy = null }
     }
 
-    fun suggestedName(ext: String) = (localDoc?.displayName?.substringBeforeLast('.') ?: "سند") + "." + ext
+    fun suggestedName(ext: String): String {
+        val base = displayTitle.ifBlank { localDoc?.displayName ?: "سند" }.substringBeforeLast('.').ifBlank { "سند" }
+        return "$base.$ext"
+    }
+
     private fun defaultExt(d: LocalDoc) = when (kind) {
         DocKind.TEXT -> "docx"; DocKind.SPREADSHEET -> "xlsx"; DocKind.PRESENTATION -> "pptx"
         else -> d.ext.ifBlank { "pdf" }
     }
-    val title get() = localDoc?.displayName ?: ""
+
+    val title get() = displayTitle.ifBlank { localDoc?.displayName ?: "" }
 
     override fun onCleared() {
+        input.close()
         if (mediaLazy.isInitialized()) media.release()
         renderScope.cancel()
         val s = session
         // The session must be destroyed on the lok thread even though viewModelScope is gone.
         if (s != null) CoroutineScope(OfficeEngine.dispatcher + NonCancellable).launch { s.close() }
-        tiles.evictAll(); thumbs.clear()
+        tiles.evictAll()
+        thumbs.evictAll()
     }
 
     companion object {
         const val TILE_PX = 256
         /** Zoom bucket → twips covered by one 256 px tile. level 0 ⇔ 1 px per 15 twips (96 dpi). */
         fun scaleOfLevel(level: Int): Double = (1.0 / 15.0) * Math.pow(2.0, level / 2.0)
-        fun tileTwips(level: Int): Long = (TILE_PX / scaleOfLevel(level)).toLong()
-        fun levelFor(scale: Double): Int = Math.round(2 * Math.log(scale * 15.0) / Math.log(2.0)).toInt()
+        fun tileTwips(level: Int): Long = (TILE_PX / scaleOfLevel(level)).toLong().coerceAtLeast(1L)
+        fun levelFor(scale: Double): Int =
+            Math.round(2 * Math.log(scale.coerceAtLeast(1e-6) * 15.0) / Math.log(2.0)).toInt()
         val READ_ONLY_COMMANDS = setOf(".uno:ExecuteSearch", ".uno:Copy", ".uno:GoToCell")
+        val READ_ONLY_KEYS = setOf(Keys.LEFT, Keys.RIGHT, Keys.UP, Keys.DOWN, Keys.HOME, Keys.END, Keys.PAGEUP, Keys.PAGEDOWN, Keys.ESCAPE)
     }
 }

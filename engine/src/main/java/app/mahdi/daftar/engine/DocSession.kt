@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
@@ -14,7 +15,7 @@ import org.libreoffice.kit.Document
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.concurrent.ConcurrentHashMap
+import java.util.ArrayDeque
 
 /** Events the editor UI reacts to (already parsed; coordinates in twips). */
 sealed interface DocEvent {
@@ -48,7 +49,8 @@ class DocSession internal constructor(
     private val _states = MutableStateFlow<Map<String, String>>(emptyMap())
     val states: StateFlow<Map<String, String>> = _states
 
-    private val pendingResults = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+    private val pendingLock = Any()
+    private val pendingResults = HashMap<String, ArrayDeque<CompletableDeferred<Boolean>>>()
     @Volatile var modified = false; private set
     @Volatile private var closed = false
     internal val isClosed get() = closed
@@ -67,7 +69,7 @@ class DocSession internal constructor(
                 DocEvent.Invalidate(TwipRect.parse(p), parts.getOrNull(4)?.toIntOrNull())
             }
             Document.CALLBACK_INVALIDATE_VISIBLE_CURSOR -> DocEvent.Cursor(TwipRect.parse(p))
-            Document.CALLBACK_CURSOR_VISIBLE -> DocEvent.CursorVisible(p == "true")
+            Document.CALLBACK_CURSOR_VISIBLE -> DocEvent.CursorVisible(p.trim() == "true")
             Document.CALLBACK_TEXT_SELECTION -> DocEvent.Selection(TwipRect.parseList(p))
             Document.CALLBACK_CELL_CURSOR -> DocEvent.CellCursor(TwipRect.parse(p))
             Document.CALLBACK_CELL_FORMULA -> DocEvent.Formula(p)
@@ -93,13 +95,21 @@ class DocSession internal constructor(
             val i = p.indexOf('='); if (i <= 0) return
             p.substring(0, i) to p.substring(i + 1)
         }
-        if (k == ".uno:ModifiedStatus") modified = v == "true"
-        _states.value = _states.value + (k to v)
+        if (k == ".uno:ModifiedStatus") modified = v.equals("true", ignoreCase = true)
+        _states.update { it + (k to v) }
     }
 
     private fun onCommandResult(p: String) = runCatching {
         val j = JSONObject(p)
-        pendingResults.remove(j.optString("commandName"))?.complete(j.optBoolean("success"))
+        val cmd = j.optString("commandName")
+        val ok = j.optBoolean("success")
+        val d = synchronized(pendingLock) {
+            val q = pendingResults[cmd]
+            val first = q?.pollFirst()
+            if (q != null && q.isEmpty()) pendingResults.remove(cmd)
+            first
+        }
+        d?.complete(ok)
     }
 
     private suspend fun <T> lok(block: Document.() -> T): T =
@@ -108,23 +118,34 @@ class DocSession internal constructor(
             doc.block()
         }
 
+    private fun Long.toSafeInt(): Int = coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+
     // ---------------------------------------------------------------- geometry
     suspend fun size(): Pair<Long, Long> = lok { documentWidth to documentHeight }
     suspend fun parts(): Int = lok { parts }
     suspend fun part(): Int = lok { part }
-    suspend fun partNames(): List<String> = lok { (0 until parts).map { getPartName(it) ?: "${it + 1}" } }
+    suspend fun partNames(): List<String> = lok {
+        (0 until parts).map { getPartName(it)?.takeUnless { n -> n.isBlank() } ?: "${it + 1}" }
+    }
     suspend fun setPart(i: Int) = lok { if (part != i) { setPart(i); resetSelection() } }
 
     // ---------------------------------------------------------------- rendering
-    private var buffer: ByteBuffer? = null
+    private var tileBuffer: ByteBuffer? = null
+    private var partBuffer: ByteBuffer? = null
+    private var thumbBuffer: ByteBuffer? = null
 
-    /** Renders [twip] into a [px]×[px] bitmap. Reuses one direct buffer. */
-    suspend fun renderTile(px: Int, twip: TwipRect, into: Bitmap? = null): Bitmap = lok {
+    private fun ensureBuffer(current: ByteBuffer?, needed: Int): ByteBuffer =
+        current?.takeIf { it.capacity() >= needed }
+            ?: ByteBuffer.allocateDirect(needed).order(ByteOrder.nativeOrder())
+
+    /** Renders [twip] into a [px]×[px] bitmap. Reuses one direct buffer. Returns null if [shouldRender] turns false on the lok thread. */
+    suspend fun renderTile(px: Int, twip: TwipRect, into: Bitmap? = null, shouldRender: () -> Boolean = { true }): Bitmap? = lok {
+        if (!shouldRender()) return@lok null
         val needed = px * px * 4
-        val buf = buffer?.takeIf { it.capacity() >= needed }
-            ?: ByteBuffer.allocateDirect(needed).order(ByteOrder.nativeOrder()).also { buffer = it }
+        val buf = ensureBuffer(tileBuffer, needed).also { tileBuffer = it }
         buf.clear()
-        paintTile(buf, px, px, twip.x.toInt(), twip.y.toInt(), twip.w.toInt(), twip.h.toInt())
+        buf.limit(needed)
+        paintTile(buf, px, px, twip.x.toSafeInt(), twip.y.toSafeInt(), twip.w.coerceAtLeast(1).toSafeInt(), twip.h.coerceAtLeast(1).toSafeInt())
         buf.rewind()
         val bmp = into?.takeIf { it.width == px && it.height == px && it.isMutable }
             ?: Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
@@ -135,8 +156,11 @@ class DocSession internal constructor(
     /** Whole current part (a slide) scaled to [w]×[h] — slideshow & thumbnails. */
     suspend fun renderPart(width: Int, height: Int): Bitmap = lok {
         val w = width.coerceIn(1, 8192); val h = height.coerceIn(1, 8192)
-        val buf = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
-        paintTile(buf, w, h, 0, 0, documentWidth.toInt(), documentHeight.toInt())
+        val needed = w * h * 4
+        val buf = ensureBuffer(partBuffer, needed).also { partBuffer = it }
+        buf.clear()
+        buf.limit(needed)
+        paintTile(buf, w, h, 0, 0, documentWidth.coerceAtLeast(1).toSafeInt(), documentHeight.coerceAtLeast(1).toSafeInt())
         buf.rewind()
         Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply { copyPixelsFromBuffer(buf) }
     }
@@ -150,8 +174,11 @@ class DocSession internal constructor(
             if (cur != index) setPart(index)
             val w = documentWidth.coerceAtLeast(1); val h = documentHeight.coerceAtLeast(1)
             val height = (widthPx * h / w).toInt().coerceIn(1, widthPx * 3)
-            val b = ByteBuffer.allocateDirect(widthPx * height * 4).order(ByteOrder.nativeOrder())
-            paintTile(b, widthPx, height, 0, 0, w.toInt(), h.toInt())
+            val needed = widthPx * height * 4
+            val b = ensureBuffer(thumbBuffer, needed).also { thumbBuffer = it }
+            b.clear()
+            b.limit(needed)
+            paintTile(b, widthPx, height, 0, 0, w.toSafeInt(), h.toSafeInt())
             b to height
         } finally {
             if (part != cur) setPart(cur)
@@ -166,15 +193,16 @@ class DocSession internal constructor(
 
     // ---------------------------------------------------------------- input
     suspend fun tap(x: Long, y: Long, count: Int = 1) = lok {
-        postMouseEvent(Document.MOUSE_EVENT_BUTTON_DOWN, x.toInt(), y.toInt(), count, Document.MOUSE_BUTTON_LEFT, 0)
-        postMouseEvent(Document.MOUSE_EVENT_BUTTON_UP, x.toInt(), y.toInt(), count, Document.MOUSE_BUTTON_LEFT, 0)
+        val ix = x.toSafeInt(); val iy = y.toSafeInt()
+        postMouseEvent(Document.MOUSE_EVENT_BUTTON_DOWN, ix, iy, count, Document.MOUSE_BUTTON_LEFT, 0)
+        postMouseEvent(Document.MOUSE_EVENT_BUTTON_UP, ix, iy, count, Document.MOUSE_BUTTON_LEFT, 0)
     }
     suspend fun drag(type: Int, x: Long, y: Long) = lok {
-        postMouseEvent(type, x.toInt(), y.toInt(), 1, Document.MOUSE_BUTTON_LEFT, 0)
+        postMouseEvent(type, x.toSafeInt(), y.toSafeInt(), 1, Document.MOUSE_BUTTON_LEFT, 0)
     }
     suspend fun setSelectionHandle(start: Boolean, x: Long, y: Long) = lok {
         setTextSelection(if (start) Document.SET_TEXT_SELECTION_START else Document.SET_TEXT_SELECTION_END,
-            x.toInt(), y.toInt())
+            x.toSafeInt(), y.toSafeInt())
     }
 
     /** Types text, one code point at a time (handles Persian, emoji surrogate pairs). */
@@ -198,14 +226,29 @@ class DocSession internal constructor(
 
     /** Runs a command and waits for its result callback (save, etc.). */
     suspend fun unoAwait(command: String, args: JSONObject? = null, timeoutMs: Long = 120_000): Boolean {
-        val d = CompletableDeferred<Boolean>().also { pendingResults[command] = it }
-        lok { postUnoCommand(command, args?.toString(), true) }
-        return withTimeoutOrNull(timeoutMs) { d.await() } ?: false.also { pendingResults.remove(command) }
+        val d = CompletableDeferred<Boolean>()
+        synchronized(pendingLock) {
+            pendingResults.getOrPut(command) { ArrayDeque() }.addLast(d)
+        }
+        try {
+            lok { postUnoCommand(command, args?.toString(), true) }
+            return withTimeoutOrNull(timeoutMs) { d.await() } ?: false
+        } finally {
+            synchronized(pendingLock) {
+                val q = pendingResults[command]
+                q?.remove(d)
+                if (q != null && q.isEmpty()) pendingResults.remove(command)
+            }
+        }
     }
 
     suspend fun selectedText(): String = lok { getTextSelection("text/plain;charset=utf-8") ?: "" }
     suspend fun paste(text: String) = lok { paste("text/plain;charset=utf-8", text) }
     suspend fun commandValues(cmd: String): String = lok { getCommandValues(cmd) ?: "" }
+
+    /** Explicit sync helpers for saveAs (TakeOwnership=false) and failed SAF write-backs. */
+    fun markModified() { modified = true }
+    fun markSaved() { modified = false }
 
     /** Saves in place, keeping the import filter (so .ppt stays .ppt, .pptm keeps its macros). */
     suspend fun save(): Boolean {
@@ -233,9 +276,15 @@ class DocSession internal constructor(
         withContext(OfficeEngine.dispatcher) {
             if (closed) return@withContext
             closed = true
+            synchronized(pendingLock) {
+                pendingResults.values.flatten().forEach { it.complete(false) }
+                pendingResults.clear()
+            }
             runCatching { doc.setMessageCallback(null); doc.destroy() }
             OfficeEngine.released(this@DocSession)
-            buffer = null
+            tileBuffer = null
+            partBuffer = null
+            thumbBuffer = null
         }
     }
 }

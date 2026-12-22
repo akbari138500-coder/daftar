@@ -8,10 +8,13 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -27,6 +30,7 @@ import app.mahdi.daftar.data.BlankKind
 import app.mahdi.daftar.data.RecentDoc
 import app.mahdi.daftar.engine.Formats
 import app.mahdi.daftar.ui.KindColors
+import app.mahdi.daftar.ui.fa
 import kotlinx.coroutines.launch
 
 private enum class Filter(val label: String) { ALL("همه"), WORD("سند"), SHEET("کاربرگ"), SLIDES("ارائه") }
@@ -34,7 +38,7 @@ private enum class Filter(val label: String) { ALL("همه"), WORD("سند"), SH
 private fun colorOf(ext: String) = when (ext.lowercase()) {
     "doc", "docx", "docm", "odt", "rtf", "txt", "dotx" -> KindColors.Word
     "xls", "xlsx", "xlsm", "xlsb", "ods", "csv" -> KindColors.Sheet
-    "ppt", "pptx", "pptm", "pps", "ppsx", "odp" -> KindColors.Slides
+    "ppt", "pptx", "pptm", "pps", "ppsx", "ppsm", "potx", "potm", "odp" -> KindColors.Slides
     else -> KindColors.Other
 }
 private fun filterOf(ext: String) = when (colorOf(ext)) {
@@ -44,7 +48,8 @@ private fun filterOf(ext: String) = when (colorOf(ext)) {
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun HomeScreen(onOpen: (Uri) -> Unit, onNew: (BlankKind) -> Unit, onSettings: () -> Unit,
-               engineError: String? = null, onRetry: () -> Unit = {}, onReport: () -> Unit = {}) {
+               engineError: String? = null, engineLoading: String? = null,
+               onRetry: () -> Unit = {}, onReport: () -> Unit = {}) {
     val app = LocalContext.current.applicationContext as DaftarApp
     val recents by app.recents.recents.collectAsState(initial = emptyList())
     val scope = rememberCoroutineScope()
@@ -59,7 +64,7 @@ fun HomeScreen(onOpen: (Uri) -> Unit, onNew: (BlankKind) -> Unit, onSettings: ()
 
     Scaffold(floatingActionButton = {
         ExtendedFloatingActionButton(onClick = { pick.launch(Formats.openMimes) },
-            text = { Text("باز کردن فایل") }, icon = { Text("📂") })
+            text = { Text("باز کردن فایل") }, icon = { Text("+") })
     }) { pad ->
         LazyColumn(Modifier.padding(pad).fillMaxSize(), contentPadding = PaddingValues(20.dp, 12.dp, 20.dp, 96.dp)) {
             item {
@@ -69,7 +74,17 @@ fun HomeScreen(onOpen: (Uri) -> Unit, onNew: (BlankKind) -> Unit, onSettings: ()
                         Text("سند، کاربرگ و ارائه — آفلاین، بدون تبلیغ", style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    TextButton(onClick = onSettings) { Text("⚙", fontSize = 22.sp) }
+                    TextButton(onClick = onSettings) { Text("تنظیمات") }
+                }
+                if (engineLoading != null) {
+                    Spacer(Modifier.height(12.dp))
+                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+                        Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                            Text(engineLoading, style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
                 }
                 if (engineError != null) {
                     Spacer(Modifier.height(12.dp))
@@ -92,9 +107,18 @@ fun HomeScreen(onOpen: (Uri) -> Unit, onNew: (BlankKind) -> Unit, onSettings: ()
                 Spacer(Modifier.height(24.dp))
                 Text("اخیر", style = MaterialTheme.typography.titleLarge)
                 HorizontalDivider(Modifier.padding(vertical = 6.dp), color = MaterialTheme.colorScheme.outlineVariant)
-                OutlinedTextField(query, { query = it }, singleLine = true, placeholder = { Text("جستجو در نام فایل‌ها") },
-                    modifier = Modifier.fillMaxWidth())
-                Row(Modifier.padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    singleLine = true,
+                    placeholder = { Text("جستجو در نام فایل‌ها") },
+                    trailingIcon = {
+                        if (query.isNotEmpty()) TextButton(onClick = { query = "" }) { Text("✕") }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Filter.entries.forEach { f -> FilterChip(filter == f, { filter = f }, { Text(f.label) }) }
                 }
             }
@@ -115,10 +139,10 @@ fun HomeScreen(onOpen: (Uri) -> Unit, onNew: (BlankKind) -> Unit, onSettings: ()
                     Column(Modifier.weight(1f)) {
                         Text(d.name, maxLines = 1, overflow = TextOverflow.Ellipsis,
                             style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-                        Text(DateUtils.getRelativeTimeSpanString(d.openedAt).toString(),
+                        Text(fa(DateUtils.getRelativeTimeSpanString(d.openedAt).toString()),
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    if (d.pinned) Text("📌")
+                    if (d.pinned) Text("★", color = MaterialTheme.colorScheme.primary)
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             }
@@ -128,8 +152,15 @@ fun HomeScreen(onOpen: (Uri) -> Unit, onNew: (BlankKind) -> Unit, onSettings: ()
         AlertDialog(onDismissRequest = { actionsFor = null }, title = { Text(d.name, maxLines = 2) },
             confirmButton = { TextButton(onClick = { scope.launch { app.recents.togglePin(d.uri) }; actionsFor = null }) {
                 Text(if (d.pinned) "برداشتن سنجاق" else "سنجاق کردن") } },
-            dismissButton = { TextButton(onClick = { scope.launch { app.recents.remove(d.uri) }; actionsFor = null }) {
-                Text("حذف از فهرست") } })
+            dismissButton = {
+                TextButton(onClick = {
+                    scope.launch {
+                        app.recents.remove(d.uri)
+                        app.documents.deleteLocalCopy(d.uri)
+                    }
+                    actionsFor = null
+                }) { Text("حذف از فهرست") }
+            })
     }
 }
 
@@ -152,13 +183,13 @@ private fun NewTile(title: String, sub: String, color: Color, modifier: Modifier
 
 @Composable
 fun SettingsScreen(theme: String, onTheme: (String) -> Unit, onReport: () -> Unit = {}, onBack: () -> Unit) {
-    Column(Modifier.fillMaxSize().padding(20.dp)) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onBack) { Text("→") }
             Text("تنظیمات", style = MaterialTheme.typography.headlineLarge)
         }
         Text("پوسته", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(top = 16.dp, bottom = 8.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf("light" to "روشن", "dark" to "تیره", "system" to "مثل گوشی").forEach { (k, l) ->
                 FilterChip(theme == k, { onTheme(k) }, { Text(l) })
             }
@@ -168,7 +199,7 @@ fun SettingsScreen(theme: String, onTheme: (String) -> Unit, onReport: () -> Uni
             "پخش صدا و ویدیوی ارائه‌ها با AndroidX Media3 (Apache-2.0). قلم‌ها: وزیرمتن و امیری (SIL OFL).",
             style = MaterialTheme.typography.bodyMedium)
         Text("عیب‌یابی", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(top = 24.dp, bottom = 8.dp))
-        Text("اگر برنامه بسته شد یا فایلی باز نشد، گزارش (بدون محتوای سندها) را بفرست تا مشکل پیدا شود.",
+        Text("اگر برنامه بسته شد یا فایلی باز نشد، گزارش (بدون محتوای سندها و نام فایل‌ها) را بفرست تا مشکل پیدا شود.",
             style = MaterialTheme.typography.bodyMedium)
         OutlinedButton(onClick = onReport, modifier = Modifier.padding(top = 8.dp)) { Text("ارسال گزارش خطا") }
     }

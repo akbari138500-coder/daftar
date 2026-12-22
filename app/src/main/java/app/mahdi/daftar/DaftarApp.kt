@@ -6,6 +6,7 @@ import app.mahdi.daftar.data.RecentStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 /** Manual DI: a handful of singletons doesn't justify a DI framework. */
 class DaftarApp : Application() {
@@ -20,5 +21,6 @@ class DaftarApp : Application() {
         CrashReporter.install(this)
         recents = RecentStore(this)
         documents = DocumentRepository(this)
+        appScope.launch { documents.cleanupStaleFiles() }
     }
 }

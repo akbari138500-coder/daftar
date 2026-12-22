@@ -22,9 +22,11 @@ APK="$CACHE/$(basename "$URL")"
 
 if [ ! -f "$APK" ] || ! echo "$SHA  $APK" | sha256sum -c --status; then
   curl -fL --retry 5 --retry-delay 5 -o "$APK.tmp" "$URL"
+  echo "$SHA  $APK.tmp" | sha256sum -c
   mv "$APK.tmp" "$APK"
+else
+  echo "$SHA  $APK" | sha256sum -c
 fi
-echo "$SHA  $APK" | sha256sum -c
 
 rm -rf "$ENGINE/assets" "$ENGINE/jniLibs"
 mkdir -p "$ENGINE/assets" "$ENGINE/jniLibs/arm64-v8a"
@@ -34,6 +36,7 @@ cp -a "$TMP/assets/." "$ENGINE/assets/"
 cp -a "$TMP/lib/arm64-v8a/." "$ENGINE/jniLibs/arm64-v8a/"
 
 # Persian fonts for document rendering (Vazirmatn as the fallback for Persian text).
+mkdir -p "$ENGINE/assets/unpack/user/fonts"
 cp "$HERE"/app/src/main/res/font/vazirmatn_*.ttf "$ENGINE/assets/unpack/user/fonts/"
 
 # Sanity: everything the runtime needs must be there.

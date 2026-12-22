@@ -48,15 +48,32 @@ echo "Using $APK"
 
 rm -rf "$ENGINE/assets" "$ENGINE/jniLibs"
 mkdir -p "$ENGINE/assets" "$ENGINE/jniLibs/arm64-v8a"
-TMP="$(mktemp -d)"
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 unzip -q "$APK" 'assets/*' 'lib/arm64-v8a/*' -d "$TMP"
 cp -a "$TMP/assets/." "$ENGINE/assets/"
 cp -a "$TMP/lib/arm64-v8a/." "$ENGINE/jniLibs/arm64-v8a/"
-rm -rf "$TMP"
 
-# Keep our copy of the LOK Java bindings in sync with the native side.
-cp android/Bootstrap/src/org/libreoffice/kit/{LibreOfficeKit,Office,Document}.java \
-   "$HERE/engine/src/main/java/org/libreoffice/kit/"
+# Persian fonts for document rendering (Vazirmatn as the fallback for Persian text).
+mkdir -p "$ENGINE/assets/unpack/user/fonts"
+cp "$HERE"/app/src/main/res/font/vazirmatn_*.ttf "$ENGINE/assets/unpack/user/fonts/"
+
+# Do NOT overwrite Daftar's small Java additions (isInitialized() in LibreOfficeKit.java,
+# rebindMessageCallback() in Document.java). Save upstream copies alongside for diffing if needed.
+for j in LibreOfficeKit.java Office.java Document.java DirectBufferAllocator.java; do
+  src="android/Bootstrap/src/org/libreoffice/kit/$j"
+  dst="$HERE/engine/src/main/java/org/libreoffice/kit/$j"
+  if [ -f "$src" ] && ! cmp -s "$src" "$dst"; then
+    cp "$src" "$dst.upstream"
+    echo "NOTE: upstream $j differs from local copy; saved to $dst.upstream (preserve Daftar additions when merging)." >&2
+  fi
+done
+
+for f in jniLibs/arm64-v8a/liblo-native-code.so jniLibs/arm64-v8a/libc++_shared.so \
+         assets/program/fundamentalrc assets/program/services.rdb assets/share/registry/main.xcd \
+         assets/unpack/program/udkapi.rdb assets/unpack/program/offapi.rdb assets/unpack/program/sofficerc \
+         assets/unpack/etc/fonts/fonts.conf; do
+  test -s "$ENGINE/$f" || { echo "missing $f" >&2; exit 1; }
+done
 
 du -sh "$ENGINE/jniLibs" "$ENGINE/assets"
-echo "Engine installed. Now: ./gradlew :app:assembleRelease"
+echo "Engine installed. Now: gradle :app:assembleRelease"

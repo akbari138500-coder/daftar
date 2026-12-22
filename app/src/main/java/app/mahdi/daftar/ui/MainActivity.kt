@@ -7,14 +7,22 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
@@ -49,6 +57,14 @@ class MainActivity : ComponentActivity() {
         val app = application as DaftarApp
         setContent {
             val theme by app.recents.theme.collectAsState(initial = "system")
+            val systemDark = isSystemInDarkTheme()
+            val isDark = when (theme) { "dark" -> true; "light" -> false; else -> systemDark }
+            SideEffect {
+                WindowCompat.getInsetsController(window, window.decorView).apply {
+                    isAppearanceLightStatusBars = !isDark
+                    isAppearanceLightNavigationBars = !isDark
+                }
+            }
             val engine by OfficeEngine.state.collectAsState()
             val status: EngineState = if (crashedBefore.value) EngineState.Failed(
                 "راه‌اندازی موتور دفعه قبل وسط کار متوقف شد (برنامه بسته شد). «تلاش دوباره» را بزن؛ اگر باز هم بسته شد، «ارسال گزارش» را بفرست.")
@@ -61,13 +77,18 @@ class MainActivity : ComponentActivity() {
                             val u = incoming.value
                             if (u != null && status is EngineState.Ready) { incoming.value = null; nav.openDoc(u) }
                         }
+                        val waitingForIncoming = incoming.value != null && status is EngineState.Starting
                         NavHost(nav, startDestination = "home", modifier = Modifier.systemBarsPadding()) {
                             composable("home") {
-                                HomeScreen(onOpen = { nav.openDoc(it) },
+                                HomeScreen(
+                                    onOpen = { nav.openDoc(it) },
                                     onNew = { nav.navigate("new/${it.name}") },
                                     onSettings = { nav.navigate("settings") },
                                     engineError = (status as? EngineState.Failed)?.message,
-                                    onRetry = { startEngine() }, onReport = { shareReport() })
+                                    engineLoading = if (waitingForIncoming) (status as EngineState.Starting).step else null,
+                                    onRetry = { startEngine() },
+                                    onReport = { shareReport() }
+                                )
                             }
                             composable("doc?u={u}", arguments = listOf(navArgument("u") { type = NavType.StringType; defaultValue = "" })) { e ->
                                 EngineGate(status, onRetry = { startEngine() }, onReport = { shareReport() }) {
@@ -109,7 +130,9 @@ class MainActivity : ComponentActivity() {
     private fun shareReport() {
         lifecycleScope.launch {
             val f = withContext(Dispatchers.IO) { runCatching { CrashReporter.buildReport(this@MainActivity) }.getOrNull() }
-            if (f != null) runCatching { startActivity(CrashReporter.shareIntent(this@MainActivity, f)) }
+            if (f != null) {
+                runCatching { startActivity(CrashReporter.shareIntent(this@MainActivity, f)) }
+            }
         }
     }
 
@@ -120,9 +143,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun uriFrom(i: Intent?): Uri? = when (i?.action) {
-        Intent.ACTION_VIEW, Intent.ACTION_EDIT -> i.data
-        Intent.ACTION_SEND -> if (Build.VERSION.SDK_INT >= 33) i.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-            else @Suppress("DEPRECATION") i.getParcelableExtra(Intent.EXTRA_STREAM)
+        Intent.ACTION_VIEW, Intent.ACTION_EDIT -> i.data ?: i.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+        Intent.ACTION_SEND -> {
+            val stream = if (Build.VERSION.SDK_INT >= 33) i.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                else @Suppress("DEPRECATION") i.getParcelableExtra(Intent.EXTRA_STREAM)
+            stream ?: i.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+        }
         else -> null
     }
 }
@@ -160,15 +186,30 @@ private fun PasswordPrompt() {
     val req by OfficeEngine.passwordRequests.collectAsState()
     val r = req ?: return
     var pwd by remember(r) { mutableStateOf("") }
-    AlertDialog(onDismissRequest = { r.answer.complete(null) },
+    var visible by remember(r) { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = { r.answer.complete(null) },
         title = { Text(if (r.toModify) "رمز ویرایش" else "این فایل رمز دارد") },
         text = {
-            Column {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(r.fileName, style = MaterialTheme.typography.bodySmall)
-                OutlinedTextField(pwd, { pwd = it }, singleLine = true, label = { Text("رمز") },
-                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation())
+                OutlinedTextField(
+                    value = pwd,
+                    onValueChange = { pwd = it },
+                    singleLine = true,
+                    label = { Text("رمز") },
+                    visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { r.answer.complete(pwd) }),
+                    trailingIcon = {
+                        TextButton(onClick = { visible = !visible }) {
+                            Text(if (visible) "مخفی" else "نمایش")
+                        }
+                    }
+                )
             }
         },
         confirmButton = { TextButton(onClick = { r.answer.complete(pwd) }) { Text("باز کن") } },
-        dismissButton = { TextButton(onClick = { r.answer.complete(null) }) { Text("بی‌خیال") } })
+        dismissButton = { TextButton(onClick = { r.answer.complete(null) }) { Text("بی‌خیال") } }
+    )
 }

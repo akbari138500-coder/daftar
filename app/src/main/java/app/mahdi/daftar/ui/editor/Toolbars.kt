@@ -6,76 +6,124 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.mahdi.daftar.engine.DocKind
 import app.mahdi.daftar.engine.Uno
+import kotlinx.coroutines.launch
 
 /** A toolbar action. [state] is the UNO command whose callback state lights it up. */
 data class Tool(val label: String, val cmd: String, val state: String? = cmd, val bold: Boolean = false,
-                val italic: Boolean = false, val underline: Boolean = false, val onClick: (() -> Unit)? = null)
+                val italic: Boolean = false, val underline: Boolean = false,
+                val description: String = label, val onClick: (() -> Unit)? = null)
 
 private val textTools = listOf(
-    Tool("B", ".uno:Bold", bold = true), Tool("I", ".uno:Italic", italic = true),
-    Tool("U", ".uno:Underline", underline = true), Tool("S̶", ".uno:Strikeout"),
-    Tool("⇥", ".uno:RightPara"), Tool("≡", ".uno:CenterPara"), Tool("⇤", ".uno:LeftPara"),
-    Tool("☰", ".uno:JustifyPara"), Tool("•", ".uno:DefaultBullet"), Tool("۱.", ".uno:DefaultNumbering"),
-    Tool("→|", ".uno:IncrementIndent", null), Tool("|←", ".uno:DecrementIndent", null),
-    Tool("ب↔", ".uno:ParaRightToLeft"), Tool("A↔", ".uno:ParaLeftToRight"),
+    Tool("B", ".uno:Bold", bold = true, description = "ضخیم"),
+    Tool("I", ".uno:Italic", italic = true, description = "مورب"),
+    Tool("U", ".uno:Underline", underline = true, description = "زیرخط"),
+    Tool("S̶", ".uno:Strikeout", description = "خط‌خورده"),
+    Tool("⇥", ".uno:RightPara", description = "راست‌چین"),
+    Tool("≡", ".uno:CenterPara", description = "وسط‌چین"),
+    Tool("⇤", ".uno:LeftPara", description = "چپ‌چین"),
+    Tool("☰", ".uno:JustifyPara", description = "هم‌تراز"),
+    Tool("•", ".uno:DefaultBullet", description = "فهرست نشانه‌دار"),
+    Tool("۱.", ".uno:DefaultNumbering", description = "فهرست شماره‌دار"),
+    Tool("→|", ".uno:IncrementIndent", null, description = "افزایش تورفتگی"),
+    Tool("|←", ".uno:DecrementIndent", null, description = "کاهش تورفتگی"),
+    Tool("ب↔", ".uno:ParaRightToLeft", description = "راست‌به‌چپ"),
+    Tool("A↔", ".uno:ParaLeftToRight", description = "چپ‌به‌راست"),
 )
 
 @Composable
 fun FormatBar(vm: EditorViewModel, onInsertImage: () -> Unit, onInsertTable: () -> Unit) {
     val states by (vm.states ?: return).collectAsState()
+    val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
     val size = states[".uno:FontHeight"]?.toFloatOrNull() ?: 12f
     val tools = when (vm.kind) {
         DocKind.SPREADSHEET -> listOf(
-            Tool("B", ".uno:Bold", bold = true), Tool("I", ".uno:Italic", italic = true),
-            Tool("U", ".uno:Underline", underline = true),
-            Tool("Σ", ".uno:AutoSum", null), Tool("٪", ".uno:NumberFormatPercent"),
-            Tool("¤", ".uno:NumberFormatCurrency"), Tool("۰٫۰", ".uno:NumberFormatDecimal"),
-            Tool("📅", ".uno:NumberFormatDate"), Tool("⇥", ".uno:AlignRight"), Tool("≡", ".uno:AlignHorizontalCenter"),
-            Tool("⇤", ".uno:AlignLeft"), Tool("⊞", ".uno:ToggleMergeCells"),
-            Tool("+سطر", ".uno:InsertRowsAfter", null), Tool("+ستون", ".uno:InsertColumnsAfter", null),
-            Tool("−سطر", ".uno:DeleteRows", null), Tool("−ستون", ".uno:DeleteColumns", null),
-            Tool("A→Z", ".uno:SortAscending", null), Tool("Z→A", ".uno:SortDescending", null),
-            Tool("▽", ".uno:DataFilterAutoFilter"), Tool("❄", ".uno:FreezePanes"),
+            Tool("B", ".uno:Bold", bold = true, description = "ضخیم"),
+            Tool("I", ".uno:Italic", italic = true, description = "مورب"),
+            Tool("U", ".uno:Underline", underline = true, description = "زیرخط"),
+            Tool("Σ", ".uno:AutoSum", null, description = "جمع خودکار"),
+            Tool("٪", ".uno:NumberFormatPercent", description = "درصد"),
+            Tool("¤", ".uno:NumberFormatCurrency", description = "ارز"),
+            Tool("۰٫۰", ".uno:NumberFormatDecimal", description = "اعشاری"),
+            Tool("تاریخ", ".uno:NumberFormatDate", description = "تاریخ"),
+            Tool("⇥", ".uno:AlignRight", description = "راست‌چین"),
+            Tool("≡", ".uno:AlignHorizontalCenter", description = "وسط‌چین"),
+            Tool("⇤", ".uno:AlignLeft", description = "چپ‌چین"),
+            Tool("⊞", ".uno:ToggleMergeCells", description = "ادغام سلول‌ها"),
+            Tool("+سطر", ".uno:InsertRowsAfter", null, description = "درج سطر"),
+            Tool("+ستون", ".uno:InsertColumnsAfter", null, description = "درج ستون"),
+            Tool("−سطر", ".uno:DeleteRows", null, description = "حذف سطر"),
+            Tool("−ستون", ".uno:DeleteColumns", null, description = "حذف ستون"),
+            Tool("A→Z", ".uno:SortAscending", null, description = "مرتب‌سازی صعودی"),
+            Tool("Z→A", ".uno:SortDescending", null, description = "مرتب‌سازی نزولی"),
+            Tool("▽", ".uno:DataFilterAutoFilter", description = "فیلتر"),
+            Tool("قفل", ".uno:FreezePanes", description = "تثبیت سطر و ستون"),
         )
         DocKind.PRESENTATION -> textTools.take(10) + listOf(
-            Tool("+اسلاید", ".uno:InsertPage", null), Tool("⧉", ".uno:DuplicatePage", null),
-            Tool("−اسلاید", ".uno:DeletePage", null), Tool("▭", ".uno:Text", null),
+            Tool("+اسلاید", ".uno:InsertPage", null, description = "اسلاید تازه"),
+            Tool("+⧉", ".uno:DuplicatePage", null, description = "تکثیر اسلاید"),
+            Tool("−اسلاید", ".uno:DeletePage", null, description = "حذف اسلاید"),
+            Tool("▭", ".uno:Text", null, description = "جعبه متن"),
         )
-        else -> textTools + listOf(Tool("⤓صفحه", ".uno:InsertPagebreak", null))
+        else -> textTools + listOf(Tool("⤓صفحه", ".uno:InsertPagebreak", null, description = "شکست صفحه"))
     }
     Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 2.dp) {
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            ToolChip("↶", false) { vm.uno(".uno:Undo") }
-            ToolChip("↷", false) { vm.uno(".uno:Redo") }
+            ToolChip("↶", false, description = "واگرد") { vm.uno(".uno:Undo") }
+            ToolChip("↷", false, description = "ازنو") { vm.uno(".uno:Redo") }
             Divider()
-            ToolChip("−", false) { vm.uno(".uno:FontHeight", Uno.fontSize((size - 1).coerceAtLeast(6f))) }
+            ToolChip("−", false, description = "کاهش اندازه قلم") { vm.uno(".uno:FontHeight", Uno.fontSize((size - 1).coerceAtLeast(6f))) }
             Text(app.mahdi.daftar.ui.fa(size.toInt().toString()), style = MaterialTheme.typography.labelLarge,
                 modifier = Modifier.padding(horizontal = 4.dp))
-            ToolChip("+", false) { vm.uno(".uno:FontHeight", Uno.fontSize((size + 1).coerceAtMost(96f))) }
+            ToolChip("+", false, description = "افزایش اندازه قلم") { vm.uno(".uno:FontHeight", Uno.fontSize((size + 1).coerceAtMost(96f))) }
             Divider()
             tools.forEach { t ->
-                ToolChip(t.label, t.state?.let { states[it] == "true" } == true, t.bold, t.italic, t.underline) {
+                val raw = t.state?.let { states[it] }
+                val active = raw.equals("true", ignoreCase = true) || raw == "1"
+                ToolChip(t.label, active, t.bold, t.italic, t.underline, t.description) {
                     t.onClick?.invoke() ?: vm.uno(t.cmd)
                 }
             }
             Divider()
-            if (vm.kind != DocKind.SPREADSHEET) ToolChip("🖼", false, onClick = onInsertImage)
-            if (vm.kind == DocKind.TEXT) ToolChip("▦", false, onClick = onInsertTable)
-            ToolChip("✂", false) { vm.uno(".uno:Cut") }
-            ToolChip("⧉", false) { vm.uno(".uno:Copy") }
-            ToolChip("📋", false) { vm.uno(".uno:Paste") }
+            if (vm.kind != DocKind.SPREADSHEET) ToolChip("تصویر", false, description = "درج تصویر", onClick = onInsertImage)
+            if (vm.kind == DocKind.TEXT) ToolChip("جدول", false, description = "درج جدول", onClick = onInsertTable)
+            ToolChip("برش", false, description = "برش") {
+                scope.launch {
+                    val txt = vm.copySelection()
+                    if (txt.isNotEmpty()) clipboard.setText(AnnotatedString(txt))
+                    vm.uno(".uno:Cut")
+                }
+            }
+            ToolChip("کپی", false, description = "کپی") {
+                scope.launch {
+                    val txt = vm.copySelection()
+                    if (txt.isNotEmpty()) clipboard.setText(AnnotatedString(txt))
+                    vm.uno(".uno:Copy")
+                }
+            }
+            ToolChip("چسباندن", false, description = "چسباندن") {
+                val clip = clipboard.getText()?.text
+                if (!clip.isNullOrEmpty()) vm.paste(clip) else vm.uno(".uno:Paste")
+            }
         }
     }
 }
@@ -86,14 +134,15 @@ private fun Divider() = Box(Modifier.padding(horizontal = 4.dp).width(1.dp).heig
 
 @Composable
 fun ToolChip(label: String, active: Boolean, bold: Boolean = false, italic: Boolean = false,
-             underline: Boolean = false, onClick: () -> Unit) {
+             underline: Boolean = false, description: String = label, onClick: () -> Unit) {
     val c = MaterialTheme.colorScheme
     Surface(onClick = onClick, shape = RoundedCornerShape(8.dp),
         color = if (active) c.primaryContainer else c.surface,
         border = BorderStroke(1.dp, if (active) c.primary else c.outlineVariant),
-        modifier = Modifier.heightIn(min = 40.dp).widthIn(min = 40.dp)) {
+        modifier = Modifier.heightIn(min = 40.dp).widthIn(min = 40.dp)
+            .semantics { contentDescription = description }) {
         Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp)) {
-            Text(label, fontSize = 16.sp, color = if (active) c.primary else c.onSurface,
+            Text(label, fontSize = 15.sp, color = if (active) c.primary else c.onSurface,
                 fontWeight = if (bold || active) FontWeight.Bold else FontWeight.Normal,
                 fontStyle = if (italic) FontStyle.Italic else FontStyle.Normal,
                 textDecoration = if (underline) TextDecoration.Underline else null)
@@ -109,8 +158,15 @@ fun FormulaBar(vm: EditorViewModel) {
         verticalAlignment = Alignment.CenterVertically) {
         Text("ƒx", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary,
             modifier = Modifier.padding(end = 8.dp))
-        OutlinedTextField(text, { text = it }, singleLine = true, modifier = Modifier.weight(1f),
-            textStyle = MaterialTheme.typography.bodyMedium)
+        OutlinedTextField(
+            value = text,
+            onValueChange = { text = it },
+            singleLine = true,
+            modifier = Modifier.weight(1f),
+            textStyle = MaterialTheme.typography.bodyMedium,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { vm.commitFormula(text) })
+        )
         TextButton(onClick = { vm.commitFormula(text) }) { Text("✓") }
     }
 }

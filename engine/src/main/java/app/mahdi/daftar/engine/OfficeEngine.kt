@@ -50,6 +50,7 @@ object OfficeEngine {
     private const val TAG = "OfficeEngine"
     private const val MARKER = "engine-init-pending"
     const val LOG_FILE = "engine-log.txt"
+    const val PREV_LOG_FILE = "engine-log.prev.txt"
 
     private val thread = Executors.newSingleThreadExecutor { r ->
         Thread(null, r, "lok", 64L * 1024 * 1024).apply { isDaemon = true } // core needs a deep stack
@@ -62,6 +63,7 @@ object OfficeEngine {
     val state: StateFlow<EngineState> = _state
     private val _password = MutableStateFlow<PasswordRequest?>(null)
     val passwordRequests: StateFlow<PasswordRequest?> = _password
+    @Volatile private var pendingDisplayName: String? = null
 
     /** The document whose callbacks the JNI layer currently delivers (it has a single slot). */
     @Volatile private var callbackOwner: DocSession? = null
@@ -89,7 +91,12 @@ object OfficeEngine {
         startLock.withLock {
             if (office != null) { _state.value = EngineState.Ready; return }
             val app = activity.applicationContext
-            logFile = File(app.filesDir, LOG_FILE).apply { runCatching { writeText("") } }
+            val currentLog = File(app.filesDir, LOG_FILE)
+            // Keep the previous session's log so pressing "retry" after a crash doesn't wipe the report.
+            if (currentLog.isFile && currentLog.length() > 0L) {
+                runCatching { currentLog.copyTo(File(app.filesDir, PREV_LOG_FILE), overwrite = true) }
+            }
+            logFile = currentLog.apply { runCatching { writeText("") } }
             val marker = File(app.filesDir, MARKER)
             try {
                 _state.value = EngineState.Starting("آماده‌سازی موتور اسناد…")
@@ -149,25 +156,36 @@ object OfficeEngine {
         if (type != Document.CALLBACK_DOCUMENT_PASSWORD &&
             type != Document.CALLBACK_DOCUMENT_PASSWORD_TO_MODIFY) return
         val url = payload ?: return
-        val req = PasswordRequest(Uri2.decodeName(url.substringAfterLast('/')),
-            toModify = type == Document.CALLBACK_DOCUMENT_PASSWORD_TO_MODIFY)
+        val name = pendingDisplayName ?: Uri2.decodeName(url.substringAfterLast('/'))
+        val req = PasswordRequest(name, toModify = type == Document.CALLBACK_DOCUMENT_PASSWORD_TO_MODIFY)
         _password.value = req
         // We are inside documentLoad() on the lok thread; LOK waits for this answer.
-        val pwd = runBlocking { withTimeoutOrNull(5 * 60_000L) { req.answer.await() } }
+        // Keep the timeout reasonably bounded so an abandoned prompt doesn't wedge the engine.
+        val pwd = runBlocking { withTimeoutOrNull(2 * 60_000L) { req.answer.await() } }
         _password.value = null
-        o.setDocumentPassword(url, pwd)   // null aborts the load cleanly
+        runCatching { o.setDocumentPassword(url, pwd) }   // null aborts the load cleanly
     }
 
     /** Loads a local file (already copied out of SAF) and prepares it for rendering. */
-    suspend fun open(file: File): DocSession = withContext(dispatcher) {
+    suspend fun open(file: File, displayName: String? = null): DocSession = withContext(dispatcher) {
         val o = office ?: throw EngineException("موتور اسناد هنوز آماده نیست.")
         if (!file.isFile) throw EngineException("فایل پیدا نشد.")
         val url = fileUrl(file)
-        log("open: $url (${file.length()} bytes)")
-        val doc = try { o.documentLoad(url) } catch (t: Throwable) { log("open: threw $t"); null }
-            ?: throw EngineException(mapLoadError(runCatching { o.error }.getOrNull()))
-        doc.initializeForRendering()
-        DocSession(doc, file, DocKind.of(doc.documentType)).also { callbackOwner = it }
+        val ext = Formats.extOf(file.name).ifBlank { "unknown" }
+        log("open: ext=.$ext size=${file.length()} bytes")
+        pendingDisplayName = displayName
+        val doc = try {
+            try { o.documentLoad(url) } catch (t: Throwable) { log("open: threw ${t.javaClass.simpleName}"); null }
+        } finally {
+            pendingDisplayName = null
+        } ?: throw EngineException(mapLoadError(runCatching { o.error }.getOrNull()))
+        try {
+            doc.initializeForRendering()
+            DocSession(doc, file, DocKind.of(doc.documentType)).also { callbackOwner = it }
+        } catch (t: Throwable) {
+            runCatching { doc.setMessageCallback(null); doc.destroy() }
+            throw t
+        }
     }
 
     private var pendingOwner: Pair<DocSession, () -> Unit>? = null

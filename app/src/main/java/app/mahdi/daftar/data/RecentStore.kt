@@ -22,9 +22,14 @@ class RecentStore(private val ctx: Context) {
     suspend fun setTheme(v: String) = ctx.store.edit { it[THEME] = v }
 
     suspend fun touch(doc: RecentDoc) = ctx.store.edit { p ->
-        val list = decode(p[KEY]).filterNot { it.uri == doc.uri }
-        val old = decode(p[KEY]).firstOrNull { it.uri == doc.uri }
-        p[KEY] = encode((listOf(doc.copy(pinned = old?.pinned ?: false)) + list).take(60))
+        val existing = decode(p[KEY])
+        val old = existing.firstOrNull { it.uri == doc.uri }
+        val updated = doc.copy(pinned = old?.pinned ?: doc.pinned)
+        val rest = existing.filterNot { it.uri == doc.uri }
+        val merged = listOf(updated) + rest
+        val pinned = merged.filter { it.pinned }
+        val unpinned = merged.filterNot { it.pinned }.take(60)
+        p[KEY] = encode(pinned + unpinned)
     }
     suspend fun remove(uri: String) = ctx.store.edit { p -> p[KEY] = encode(decode(p[KEY]).filterNot { it.uri == uri }) }
     suspend fun togglePin(uri: String) = ctx.store.edit { p ->

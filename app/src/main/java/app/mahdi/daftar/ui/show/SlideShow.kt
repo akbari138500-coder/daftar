@@ -2,11 +2,14 @@ package app.mahdi.daftar.ui.show
 
 import android.app.Activity
 import android.view.WindowManager
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -42,6 +45,8 @@ fun SlideShow(vm: EditorViewModel, onExit: () -> Unit) {
     var video by remember { mutableStateOf(false) }
     val playing by vm.media.playing.collectAsState()
 
+    BackHandler(onBack = onExit)
+
     DisposableEffect(Unit) {
         val win = (ctx as Activity).window
         val ctl = WindowCompat.getInsetsController(win, win.decorView)
@@ -56,27 +61,45 @@ fun SlideShow(vm: EditorViewModel, onExit: () -> Unit) {
     }
 
     LaunchedEffect(index, size) {
-        if (size.width == 0) return@LaunchedEffect
-        val ratio = vm.docW.toFloat() / vm.docH
-        val (w, h) = if (size.width.toFloat() / size.height > ratio)
-            (size.height * ratio).toInt() to size.height else size.width to (size.width / ratio).toInt()
+        if (size.width <= 0 || size.height <= 0 || vm.docW <= 0 || vm.docH <= 0) return@LaunchedEffect
+        val ratio = vm.docW.toFloat() / vm.docH.toFloat()
+        val (w, h) = if (size.width.toFloat() / size.height.toFloat() > ratio)
+            (size.height * ratio).toInt().coerceAtLeast(1) to size.height
+        else
+            size.width to (size.width / ratio).toInt().coerceAtLeast(1)
         slide = vm.slideBitmap(index, w, h)?.asImageBitmap()
         vm.onSlideVisible(index, autoStart = true)
     }
 
-    fun go(d: Int) {
-        val n = (index + d).coerceIn(0, vm.parts.lastIndex)
+    val goState by rememberUpdatedState<(Int) -> Unit> { d ->
+        val last = vm.parts.lastIndex.coerceAtLeast(0)
+        val n = (index + d).coerceIn(0, last)
         if (n != index) index = n else if (d > 0) onExit()
     }
+    val widthState by rememberUpdatedState(size.width)
 
     Box(Modifier.fillMaxSize().background(Color.Black).onSizeChanged { size = it }
         .pointerInput(Unit) {
-            detectTapGestures(onTap = { p -> if (p.x < size.width / 3f) go(+1) else if (p.x > size.width * 2 / 3f) go(-1) else chrome = !chrome })
+            detectTapGestures(onTap = { p ->
+                val w = widthState
+                if (w <= 0) return@detectTapGestures
+                // RTL book order: tap left = next slide, tap right = previous slide.
+                when {
+                    p.x < w / 3f -> goState(+1)
+                    p.x > w * 2f / 3f -> goState(-1)
+                    else -> chrome = !chrome
+                }
+            })
         }
         .pointerInput(Unit) {
             var total = 0f
-            detectHorizontalDragGestures(onDragStart = { total = 0f },
-                onDragEnd = { if (total < -80) go(+1) else if (total > 80) go(-1) }) { _, d -> total += d }
+            detectHorizontalDragGestures(
+                onDragStart = { total = 0f },
+                onDragEnd = {
+                    // RTL swipe order: swipe right (pull next page from left) = next, swipe left = previous.
+                    if (total > 80f) goState(+1) else if (total < -80f) goState(-1)
+                }
+            ) { _, d -> total += d }
         }) {
         slide?.let { Image(it, null, Modifier.align(Alignment.Center).fillMaxSize(), contentScale = ContentScale.Fit) }
 
@@ -86,12 +109,22 @@ fun SlideShow(vm: EditorViewModel, onExit: () -> Unit) {
                 .padding(8.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("${fa((index + 1).toString())} / ${fa(vm.parts.size.toString())}", color = Color.White)
-            items.forEach { m ->
-                AssistChip(onClick = { vm.media.toggle(m); if (m.isVideo) video = true },
-                    label = { Text((if (playing == m) "■ " else if (m.isVideo) "🎬 " else "🔊 ") + m.title,
-                        color = Color.White, maxLines = 1) })
+            Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                items.forEach { m ->
+                    AssistChip(
+                        onClick = {
+                            val started = vm.media.toggle(m)
+                            if (m.isVideo && started) video = true
+                        },
+                        label = {
+                            Text((if (playing == m) "■ " else if (m.isVideo) "▶ " else "♪ ") + m.title,
+                                color = Color.White, maxLines = 1)
+                        }
+                    )
+                }
             }
-            Spacer(Modifier.weight(1f))
             if (chrome) TextButton(onClick = onExit) { Text("پایان نمایش", color = Color.White) }
         }
     }

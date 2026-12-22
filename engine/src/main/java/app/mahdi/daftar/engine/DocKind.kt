@@ -50,14 +50,19 @@ object Formats {
 
     fun mimeOf(ext: String): String = when (ext.lowercase()) {
         "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        "dotx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.template"
         "docm" -> "application/vnd.ms-word.document.macroEnabled.12"
         "doc" -> "application/msword"
         "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         "xlsm" -> "application/vnd.ms-excel.sheet.macroEnabled.12"
+        "xlsb" -> "application/vnd.ms-excel.sheet.binary.macroEnabled.12"
         "xls" -> "application/vnd.ms-excel"
         "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
         "pptm" -> "application/vnd.ms-powerpoint.presentation.macroEnabled.12"
         "ppsx" -> "application/vnd.openxmlformats-officedocument.presentationml.slideshow"
+        "ppsm" -> "application/vnd.ms-powerpoint.slideshow.macroEnabled.12"
+        "potx" -> "application/vnd.openxmlformats-officedocument.presentationml.template"
+        "potm" -> "application/vnd.ms-powerpoint.template.macroEnabled.12"
         "ppt", "pps" -> "application/vnd.ms-powerpoint"
         "odt" -> "application/vnd.oasis.opendocument.text"
         "ods" -> "application/vnd.oasis.opendocument.spreadsheet"
@@ -66,6 +71,13 @@ object Formats {
         "rtf" -> "application/rtf"; "csv" -> "text/csv"; "txt" -> "text/plain"
         "pdf" -> "application/pdf"; "epub" -> "application/epub+zip"
         else -> "application/octet-stream"
+    }
+
+    /** Returns the lowercase extension without dot, or empty string if the name has no dot. */
+    fun extOf(fileName: String): String {
+        val base = fileName.substringAfterLast('/').substringAfterLast('\\')
+        val dot = base.lastIndexOf('.')
+        return if (dot > 0 && dot < base.lastIndex) base.substring(dot + 1).lowercase() else ""
     }
 
     /** OOXML presentation packages whose media we can index directly. */

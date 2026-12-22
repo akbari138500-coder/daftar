@@ -16,7 +16,9 @@ jobs:
       # ubuntu-latest ships the Android SDK in $ANDROID_HOME (android-actions/setup-android currently
       # fails on its sdkmanager license step), and AGP downloads any missing platform itself.
       - uses: actions/cache@v4
-        with: { path: ~/.cache/daftar, key: engine-lo-26.2.7.3-135 }
+        with:
+          path: ~/.cache/daftar
+          key: engine-${{ hashFiles('scripts/fetch-engine.sh') }}
       - name: Install office engine (prebuilt LibreOffice 26.2, pinned)
         run: ./scripts/fetch-engine.sh
 
@@ -24,30 +26,42 @@ jobs:
         env:
           KEYSTORE_BASE64: ${{ secrets.DAFTAR_KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.DAFTAR_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.DAFTAR_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.DAFTAR_KEY_PASSWORD }}
         run: |
           if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ]; then
             mkdir -p "$RUNNER_TEMP/sign"
-            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/sign/daftar.jks"
-            printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=daftar\nkeyPassword=%s\n' \
-              "$RUNNER_TEMP/sign/daftar.jks" "$STORE_PASSWORD" "$STORE_PASSWORD" > keystore.properties
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/sign/daftar.jks"
+            echo "DAFTAR_STORE_FILE=$RUNNER_TEMP/sign/daftar.jks" >> "$GITHUB_ENV"
+            echo "DAFTAR_KEY_ALIAS=${KEY_ALIAS:-daftar}" >> "$GITHUB_ENV"
             echo "Signing with the permanent Daftar key."
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "::error::Missing DAFTAR_KEYSTORE_BASE64 / DAFTAR_STORE_PASSWORD for release tag $GITHUB_REF."
+            exit 1
           else
             echo "::warning::No DAFTAR_KEYSTORE secrets: the APK is signed with the debug key."
           fi
 
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: "8.10.2" }
-      - run: gradle :app:assembleRelease --stacktrace
+      - name: Build release APK
+        env:
+          DAFTAR_STORE_PASSWORD: ${{ secrets.DAFTAR_STORE_PASSWORD }}
+          DAFTAR_KEY_PASSWORD: ${{ secrets.DAFTAR_KEY_PASSWORD }}
+        run: gradle :engine:testDebugUnitTest :app:testDebugUnitTest :app:assembleRelease --stacktrace
 
       - name: Verify APK
         run: |
           APK=$(ls app/build/outputs/apk/release/*.apk | head -n1)
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)
           "$BT"/apksigner verify --print-certs "$APK" | head -n 4
-          unzip -l "$APK" | grep -E 'liblo-native-code.so|assets/unpack/program/udkapi.rdb|assets/program/fundamentalrc' 
+          unzip -l "$APK" | grep -E 'liblo-native-code.so|assets/unpack/program/udkapi.rdb|assets/program/fundamentalrc'
           VER=$(grep versionName app/build.gradle.kts | head -1 | sed 's/.*"\(.*\)".*/\1/')
           mkdir -p out && cp "$APK" "out/Daftar-$VER.apk" && ls -lh out/
-          rm -f keystore.properties
+
+      - name: Cleanup signing material
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/sign" keystore.properties
 
       - uses: actions/upload-artifact@v4
         with: { name: Daftar-apk, path: out/*.apk, compression-level: 0 }

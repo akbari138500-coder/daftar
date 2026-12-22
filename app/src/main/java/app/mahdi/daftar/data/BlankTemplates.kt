@@ -20,7 +20,31 @@ object BlankTemplates {
     private const val NS = "xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" " +
         "xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" " +
         "xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" " +
-        "xmlns:draw=\"urn:oasis:names:tc:opendocument:xmlns:drawing:1.0\" office:version=\"1.3\""
+        "xmlns:draw=\"urn:oasis:names:tc:opendocument:xmlns:drawing:1.0\" " +
+        "xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\" " +
+        "xmlns:fo=\"urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0\" " +
+        "office:version=\"1.3\""
+
+    private fun stylesXml(kind: BlankKind): String {
+        val defaultFamily = when (kind) {
+            BlankKind.TEXT -> "paragraph"
+            BlankKind.SHEET -> "table"
+            BlankKind.SLIDES -> "graphic"
+        }
+        return """<?xml version="1.0" encoding="UTF-8"?>
+<office:document-styles $NS>
+ <office:styles>
+  <style:default-style style:family="$defaultFamily">
+   <style:paragraph-properties style:writing-mode="rl-tb" fo:text-align="start"/>
+   <style:text-properties style:font-name-complex="Vazirmatn" style:font-name="Vazirmatn"/>
+  </style:default-style>
+  <style:style style:name="Standard" style:family="paragraph" style:class="text">
+   <style:paragraph-properties style:writing-mode="rl-tb" fo:text-align="start"/>
+   <style:text-properties style:font-name-complex="Vazirmatn" style:font-name="Vazirmatn"/>
+  </style:style>
+ </office:styles>
+</office:document-styles>"""
+    }
 
     fun write(kind: BlankKind, f: File) {
         ZipOutputStream(f.outputStream()).use { z ->
@@ -34,8 +58,11 @@ object BlankTemplates {
             z.write(("""<?xml version="1.0" encoding="UTF-8"?>
 <manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.3">
  <manifest:file-entry manifest:full-path="/" manifest:media-type="${kind.mime}"/>
+ <manifest:file-entry manifest:full-path="styles.xml" manifest:media-type="text/xml"/>
  <manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>
 </manifest:manifest>""").toByteArray()); z.closeEntry()
+            z.putNextEntry(ZipEntry("styles.xml"))
+            z.write(stylesXml(kind).toByteArray()); z.closeEntry()
             z.putNextEntry(ZipEntry("content.xml"))
             z.write("""<?xml version="1.0" encoding="UTF-8"?><office:document-content $NS><office:body>${kind.body}</office:body></office:document-content>""".toByteArray())
             z.closeEntry()

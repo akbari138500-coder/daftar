@@ -56,7 +56,11 @@ object CrashReporter {
                 e.traceInputStream?.bufferedReader()?.use { r -> sb.append(r.readText().take(16_000)).append('\n') }
             }
         }
-        File(ctx.filesDir, EXITS).appendText(sb.toString())
+        val exitsFile = File(ctx.filesDir, EXITS)
+        exitsFile.appendText(sb.toString())
+        if (exitsFile.length() > 120_000L) {
+            runCatching { exitsFile.writeText(exitsFile.readText().takeLast(100_000)) }
+        }
         seenFile.writeText(list.maxOf { it.timestamp }.toString())
     }
 
@@ -79,8 +83,10 @@ object CrashReporter {
         val dir = File(ctx.cacheDir, "export").apply { mkdirs() }
         val out = File(dir, "daftar-report.txt")
         val pi = runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0) }.getOrNull()
+        val versionCode = if (pi == null) "" else if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode.toString()
+            else @Suppress("DEPRECATION") pi.versionCode.toString()
         val sb = StringBuilder()
-        sb.append("Daftar ${pi?.versionName} (${if (Build.VERSION.SDK_INT >= 28) pi?.longVersionCode else ""})\n")
+        sb.append("Daftar ${pi?.versionName} ($versionCode)\n")
         sb.append("Device: ${Build.MANUFACTURER} ${Build.MODEL} | Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}) | ABIs ${Build.SUPPORTED_ABIS.joinToString()}\n")
         sb.append("Engine: ${OfficeEngine.state.value}\n")
         sb.append("Generated: ${stamp(System.currentTimeMillis())}\n\n")
@@ -90,6 +96,7 @@ object CrashReporter {
         }
         runCatching { recordExitReasons(ctx) }
         section("Engine startup log", File(ctx.filesDir, OfficeEngine.LOG_FILE))
+        section("Previous engine log", File(ctx.filesDir, OfficeEngine.PREV_LOG_FILE))
         section("Process exit reasons", File(ctx.filesDir, EXITS))
         section("Last Java crash", File(ctx.filesDir, JAVA_CRASH))
         sb.append("----- logcat (this app only) -----\n").append(logcat()).append('\n')
@@ -110,9 +117,20 @@ object CrashReporter {
     /** Apps may read their own log lines (also from earlier processes of the same app). */
     private fun logcat(): String = runCatching {
         val p = ProcessBuilder("logcat", "-d", "-v", "threadtime", "-t", "4000").redirectErrorStream(true).start()
-        val text = p.inputStream.bufferedReader().use { it.readText() }
-        p.waitFor(5, TimeUnit.SECONDS)
-        text.takeLast(400_000)
+        val buf = ArrayDeque<String>()
+        var totalChars = 0
+        val maxChars = 400_000
+        p.inputStream.bufferedReader().useLines { lines ->
+            for (line in lines) {
+                buf.addLast(line)
+                totalChars += line.length + 1
+                while (totalChars > maxChars && buf.isNotEmpty()) {
+                    totalChars -= buf.removeFirst().length + 1
+                }
+            }
+        }
+        if (!p.waitFor(5, TimeUnit.SECONDS)) p.destroyForcibly()
+        buf.joinToString("\n")
     }.getOrElse { "(logcat unavailable: $it)" }
 
     private fun stamp(t: Long) = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(t))
