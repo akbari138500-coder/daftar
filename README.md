@@ -72,3 +72,20 @@ LibreOffice Viewer این کپی را خودش در Java انجام می‌ده�
 
 هسته Collabora/LibreOffice: MPL-2.0 (کد منبع هسته باید همراه نسخه‌ی منتشرشده در دسترس باشد؛ لینک مخزن کافی است).
 Media3/AndroidX/Kotlin: Apache-2.0. وزیرمتن و امیری: SIL OFL.
+
+## موتور سبک (Slim) روی ماشین مجازی
+
+روی یک اوبونتو ۲۴.۰۴ (۴ هسته، ۱۵ گیگ رم + ۸ گیگ swap، حدود ۶۰ گیگ فضای آزاد):
+
+```bash
+git clone https://github.com/akbari138500-coder/daftar && cd daftar
+bash scripts/vm-setup.sh          # یک‌بار: پیش‌نیازها، SDK، NDK r28c
+source ~/.daftar-env
+tmux new -s core                  # بیلد چند ساعت طول می‌کشد
+GH_TOKEN=<توکن> bash scripts/build-engine.sh
+```
+
+خروجی `out/engine-slim-arm64.tar.zst` است و با GH_TOKEN در ریلیز `engine-slim` آپلود می‌شود؛
+بعد در Actions: Build Daftar → Run workflow → engine = slim.
+`AGGRESSIVE=1` پایگاه‌داده، ماکروی BASIC و افزونه‌ها را هم حذف می‌کند (کوچک‌تر، ولی ممکن است بیلد نشود).
+`LTO=1` کتابخانه را کوچک‌تر و سریع‌تر می‌کند ولی رم زیادی می‌خواهد. `PRUNE_FONTS=1` فقط فونت‌های لازم را نگه می‌دارد.

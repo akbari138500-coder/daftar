@@ -2,6 +2,12 @@ name: Build Daftar
 
 on:
   workflow_dispatch:
+    inputs:
+      engine:
+        description: "Office core: fdroid (prebuilt LibreOffice 26.2) or slim (release engine-slim from scripts/build-engine.sh)"
+        type: choice
+        options: [fdroid, slim]
+        default: fdroid
   push:
     tags: ["v*"]
 
@@ -19,7 +25,10 @@ jobs:
         with:
           path: ~/.cache/daftar
           key: engine-${{ hashFiles('scripts/fetch-engine.sh') }}
-      - name: Install office engine (prebuilt LibreOffice 26.2, pinned)
+      - name: Install office engine (${{ inputs.engine || 'fdroid' }})
+        env:
+          ENGINE: ${{ inputs.engine || 'fdroid' }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: ./scripts/fetch-engine.sh
 
       - name: Signing key
