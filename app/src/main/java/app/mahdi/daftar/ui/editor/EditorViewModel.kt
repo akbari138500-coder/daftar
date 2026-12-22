@@ -40,7 +40,7 @@ sealed interface InputOp {
 /** A rendered tile: [level] is the power-of-√2 zoom bucket it was drawn at. */
 data class TileKey(val part: Int, val level: Int, val col: Int, val row: Int)
 
-private class CachedTile(val bitmap: Bitmap, val image: ImageBitmap)
+class CachedTile(val bitmap: Bitmap, val image: ImageBitmap, val srcX: Int, val srcY: Int)
 
 class EditorViewModel(app: Application) : AndroidViewModel(app) {
     private val repo = (app as DaftarApp).documents
@@ -161,14 +161,17 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun indexMedia(s: DocSession, doc: LocalDoc) {
         val dir = File(getApplication<Application>().cacheDir, "media/${doc.file.parentFile?.name}")
-        val pkg = if (Formats.isOoxmlPresentation(doc.ext)) doc.file else withContext(Dispatchers.IO) {
-            // .ppt/.pps/.odp: let the core export a pptx copy, which carries the sounds.
-            runCatching {
-                File(dir, "index.pptx").also {
-                    dir.mkdirs()
-                    s.saveAs(it, "pptx")
-                }
-            }.getOrNull()
+        val pkg = if (Formats.isOoxmlPresentation(doc.ext)) doc.file else {
+            // Let the first slide render before blocking the lok thread with .ppt/.odp -> .pptx export.
+            delay(1500)
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    File(dir, "index.pptx").also {
+                        dir.mkdirs()
+                        s.saveAs(it, "pptx")
+                    }
+                }.getOrNull()
+            }
         } ?: return
         slideMedia = withContext(Dispatchers.IO) { PresentationMedia.index(pkg, dir) }
         onSlideVisible(part, autoStart = false)
@@ -196,7 +199,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     private val tiles = object : LruCache<TileKey, CachedTile>(maxKb) {
         override fun sizeOf(key: TileKey, value: CachedTile) = (value.bitmap.byteCount / 1024).coerceAtLeast(1)
     }
-    private val inFlight = Collections.synchronizedSet(HashSet<TileKey>())
+    /** Tracks in-flight tile renders mapped to the clearGeneration they belong to (prevents stuck white tiles). */
+    private val inFlight = java.util.concurrent.ConcurrentHashMap<TileKey, Int>()
     /** Tiles whose content changed: still drawn (no flicker) but re-rendered. key → invalidation generation. */
     private val stale = java.util.concurrent.ConcurrentHashMap<TileKey, Int>()
     private val generation = java.util.concurrent.atomic.AtomicInteger()
@@ -206,15 +210,46 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     /** Zoom level the canvas currently draws; queued tiles of other levels are skipped. */
     @Volatile var visibleLevel = Int.MIN_VALUE
 
-    fun tileImage(key: TileKey): ImageBitmap? = tiles.get(key)?.image
+    /** Single-shot full-slide image for PRESENTATION/DRAWING (eliminates tile seams completely). */
+    var fullSlide by mutableStateOf<Pair<Int, ImageBitmap>?>(null); private set
+    private var fullSlideJob: Job? = null
+    private var fullSlideKey: Triple<Int, Int, Int>? = null
+    private var fullSlideDirty = true
+
+    fun requestFullSlide(partIndex: Int, widthPx: Int, heightPx: Int) {
+        val s = session ?: return
+        val targetW = widthPx.coerceIn(64, 2048)
+        val targetH = heightPx.coerceIn(64, 2048)
+        val key = Triple(partIndex, targetW, targetH)
+        if (!fullSlideDirty && fullSlideKey == key && fullSlide?.first == partIndex) return
+        if (fullSlideJob?.isActive == true && fullSlideKey == key) return
+        fullSlideKey = key
+        fullSlideDirty = false
+        fullSlideJob?.cancel()
+        val startClear = clearGeneration.get()
+        fullSlideJob = viewModelScope.launch {
+            val bmp = runCatching { s.renderPart(index = partIndex, width = targetW, height = targetH) }.getOrNull()
+            if (bmp != null && clearGeneration.get() == startClear && part == partIndex) {
+                fullSlide = partIndex to bmp.asImageBitmap()
+            } else if (bmp == null && clearGeneration.get() == startClear && part == partIndex) {
+                // Allow retry on next draw/recompose rather than staying blank.
+                fullSlideDirty = true
+            }
+        }
+    }
+
+    /** Returns the cached tile plus its left/top source pixel offset (accounting for edge bleed). */
+    fun tileEntry(key: TileKey): CachedTile? = tiles.get(key)
 
     /** Requests a tile (or a fresh copy of a stale one); recomposes via [tilesVersion] when it lands. */
     fun requestTile(key: TileKey) {
         val s = session ?: return
         if (tiles.get(key) != null && !stale.containsKey(key)) return
-        if (!inFlight.add(key)) return
-        val startGen = generation.get()
         val startClear = clearGeneration.get()
+        val existing = inFlight[key]
+        if (existing != null && existing >= startClear) return
+        inFlight[key] = startClear
+        val startGen = generation.get()
         renderScope.launch {
             try {
                 if (clearGeneration.get() != startClear || key.part != part ||
@@ -223,18 +258,31 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 if (key.level != lastZoomLevel && kind == DocKind.SPREADSHEET) {
                     lastZoomLevel = key.level; s.setZoom(TILE_PX, tw.toInt())
                 }
-                val bmp = s.renderTile(TILE_PX, TwipRect(key.col * tw, key.row * tw, tw, tw)) {
+                // Overscan by TILE_BLEED_PX on interior edges so LibreOffice's mm100 rounding never leaves white seams.
+                val bleedTw = (tw * TILE_BLEED_PX / TILE_PX).coerceAtLeast(1L)
+                val baseX = key.col * tw
+                val baseY = key.row * tw
+                val bleedL = if (baseX >= bleedTw) bleedTw else 0L
+                val bleedT = if (baseY >= bleedTw) bleedTw else 0L
+                val srcX = if (bleedL > 0L) TILE_BLEED_PX else 0
+                val srcY = if (bleedT > 0L) TILE_BLEED_PX else 0
+                val pxW = TILE_PX + srcX + TILE_BLEED_PX
+                val pxH = TILE_PX + srcY + TILE_BLEED_PX
+                val rect = TwipRect(baseX - bleedL, baseY - bleedT, tw + bleedL + bleedTw, tw + bleedT + bleedTw)
+                val bmp = s.renderTile(pxW, pxH, rect, partIndex = key.part) {
                     clearGeneration.get() == startClear && key.part == part &&
                         (visibleLevel == Int.MIN_VALUE || key.level == visibleLevel)
                 } ?: return@launch
                 if (clearGeneration.get() != startClear || key.part != part) return@launch
-                tiles.put(key, CachedTile(bmp, bmp.asImageBitmap()))
+                tiles.put(key, CachedTile(bmp, bmp.asImageBitmap(), srcX, srcY))
                 // Only clear the stale mark if nothing invalidated this tile after we started.
                 stale[key]?.let { g -> if (g <= startGen) stale.remove(key, g) }
                 withContext(Dispatchers.Main) { tilesVersion++ }
             } catch (e: CancellationException) { throw e
             } catch (_: Throwable) {
-            } finally { inFlight.remove(key) }
+            } finally {
+                inFlight.remove(key, startClear)
+            }
         }
     }
 
@@ -247,6 +295,9 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         }
         // A thumbnail pass switches parts back and forth; coalesce its whole-view invalidations into one.
         if (r == null && thumbJob?.isActive == true) { pendingFullInvalidate = true; return }
+        if (kind == DocKind.PRESENTATION || kind == DocKind.DRAWING) {
+            fullSlideDirty = true
+        }
         for (k in tiles.snapshot().keys) {
             if (k.part != part) continue
             if (r == null) { stale[k] = g; continue }
@@ -258,8 +309,10 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     private fun clearTiles() {
         clearGeneration.incrementAndGet()
         generation.incrementAndGet()
+        inFlight.clear()
         stale.clear()
         tiles.evictAll()
+        fullSlideDirty = true
         tilesVersion++
     }
 
@@ -275,13 +328,19 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
     fun cachedThumbnail(i: Int): Bitmap? = thumbs.get(i)
 
+    fun cancelThumbnails() {
+        thumbJob?.cancel()
+        thumbJob = null
+    }
+
     /** Renders missing/dirty thumbnails, at most one pass at a time. */
     fun requestThumbnails(indices: Collection<Int>, w: Int) {
-        if (thumbJob?.isActive == true) return
+        if (showingSlides || thumbJob?.isActive == true) return
         val todo = indices.filter { thumbs.get(it) == null || it in dirtyThumbs }
         if (todo.isEmpty()) return
         thumbJob = viewModelScope.launch {
             for (i in todo) {
+                if (showingSlides) break
                 dirtyThumbs.remove(i)
                 val b = thumbnail(i, w) ?: continue
                 thumbs.put(i, b); thumbsVersion++
@@ -331,17 +390,29 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
     fun selectPart(i: Int) = viewModelScope.launch {
         val s = session ?: return@launch
-        s.setPart(i); part = i; refreshSize()
+        cancelThumbnails()
+        s.setPart(i); part = i
+        fullSlide = null; fullSlideKey = null; fullSlideDirty = true
+        refreshSize()
         cursor = null; selection = emptyList(); cellCursor = null
         if (kind == DocKind.PRESENTATION) onSlideVisible(i, autoStart = false)
     }
 
     suspend fun thumbnail(i: Int, w: Int): Bitmap? = runCatching { session?.renderThumbnail(i, w) }.getOrNull()
-    suspend fun slideBitmap(i: Int, w: Int, h: Int): Bitmap? = runCatching {
+
+    /** Atomically switches to slide [i] and renders it in a single lok call (used by SlideShow). */
+    suspend fun slideBitmap(i: Int, w: Int, h: Int): Bitmap? {
         val s = session ?: return null
-        if (s.part() != i) { s.setPart(i); part = i; refreshSize() }
-        s.renderPart(w, h)
-    }.getOrNull()
+        cancelThumbnails()
+        val bmp = runCatching { s.renderPart(index = i, width = w, height = h) }.getOrNull()
+        if (part != i) {
+            part = i
+            runCatching { s.size() }.getOrNull()?.let { (dw, dh) ->
+                if (dw > 0 && dh > 0) { docW = dw; docH = dh }
+            }
+        }
+        return bmp
+    }
 
     fun commitFormula(text: String) {
         // Routed through the ordered input channel so formula edits never interleave with keystrokes.
@@ -495,6 +566,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         input.close()
+        fullSlideJob?.cancel()
+        thumbJob?.cancel()
         if (mediaLazy.isInitialized()) media.release()
         renderScope.cancel()
         val s = session
@@ -506,6 +579,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
         const val TILE_PX = 256
+        const val TILE_BLEED_PX = 2
         /** Zoom bucket → twips covered by one 256 px tile. level 0 ⇔ 1 px per 15 twips (96 dpi). */
         fun scaleOfLevel(level: Int): Double = (1.0 / 15.0) * Math.pow(2.0, level / 2.0)
         fun tileTwips(level: Int): Long = (TILE_PX / scaleOfLevel(level)).toLong().coerceAtLeast(1L)

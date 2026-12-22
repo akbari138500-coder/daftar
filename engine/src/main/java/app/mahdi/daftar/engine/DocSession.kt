@@ -133,59 +133,177 @@ class DocSession internal constructor(
     private var tileBuffer: ByteBuffer? = null
     private var partBuffer: ByteBuffer? = null
     private var thumbBuffer: ByteBuffer? = null
+    private val zeroChunk = ByteArray(64 * 1024)
 
     private fun ensureBuffer(current: ByteBuffer?, needed: Int): ByteBuffer =
         current?.takeIf { it.capacity() >= needed }
             ?: ByteBuffer.allocateDirect(needed).order(ByteOrder.nativeOrder())
 
-    /** Renders [twip] into a [px]×[px] bitmap. Reuses one direct buffer. Returns null if [shouldRender] turns false on the lok thread. */
-    suspend fun renderTile(px: Int, twip: TwipRect, into: Bitmap? = null, shouldRender: () -> Boolean = { true }): Bitmap? = lok {
-        if (!shouldRender()) return@lok null
-        val needed = px * px * 4
-        val buf = ensureBuffer(tileBuffer, needed).also { tileBuffer = it }
+    private fun clearBuffer(buf: ByteBuffer, bytes: Int) {
         buf.clear()
-        buf.limit(needed)
-        paintTile(buf, px, px, twip.x.toSafeInt(), twip.y.toSafeInt(), twip.w.coerceAtLeast(1).toSafeInt(), twip.h.coerceAtLeast(1).toSafeInt())
+        buf.limit(bytes)
+        var remaining = bytes
+        while (remaining > 0) {
+            val n = minOf(remaining, zeroChunk.size)
+            buf.put(zeroChunk, 0, n)
+            remaining -= n
+        }
         buf.rewind()
-        val bmp = into?.takeIf { it.width == px && it.height == px && it.isMutable }
-            ?: Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
-        bmp.copyPixelsFromBuffer(buf)
-        bmp
     }
 
-    /** Whole current part (a slide) scaled to [w]×[h] — slideshow & thumbnails. */
-    suspend fun renderPart(width: Int, height: Int): Bitmap = lok {
-        val w = width.coerceIn(1, 8192); val h = height.coerceIn(1, 8192)
-        val needed = w * h * 4
-        val buf = ensureBuffer(partBuffer, needed).also { partBuffer = it }
-        buf.clear()
-        buf.limit(needed)
-        paintTile(buf, w, h, 0, 0, documentWidth.coerceAtLeast(1).toSafeInt(), documentHeight.coerceAtLeast(1).toSafeInt())
+    /** Samples an 8×8 grid inside [buf] to detect when LibreOffice skipped painting completely (all alpha/bytes 0). */
+    private fun hasPaintedPixels(buf: ByteBuffer, w: Int, h: Int): Boolean {
+        val total = w * h
+        if (total <= 0) return false
+        val stepX = (w / 8).coerceAtLeast(1)
+        val stepY = (h / 8).coerceAtLeast(1)
+        var y = stepY / 2
+        while (y < h) {
+            var x = stepX / 2
+            while (x < w) {
+                val idx = (y * w + x) * 4
+                if (idx + 3 < buf.limit() && buf.getInt(idx) != 0) return true
+                x += stepX
+            }
+            y += stepY
+        }
+        return false
+    }
+
+    /** Creates an ARGB_8888 Bitmap from [buf], compositing transparent pixels over white when [opaqueWhiteBg] is true. */
+    private fun bitmapFromBuffer(buf: ByteBuffer, w: Int, h: Int, opaqueWhiteBg: Boolean): Bitmap {
         buf.rewind()
-        Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply { copyPixelsFromBuffer(buf) }
+        val raw = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply { copyPixelsFromBuffer(buf) }
+        if (!opaqueWhiteBg) return raw
+        // If LibreOffice painted with COL_TRANSPARENT background, ensure slides don't show black-on-black.
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(out)
+        canvas.drawColor(android.graphics.Color.WHITE)
+        canvas.drawBitmap(raw, 0f, 0f, null)
+        raw.recycle()
+        return out
+    }
+
+    private fun Document.ensurePart(expectedPart: Int?, temporarily: Boolean): Int? {
+        if (expectedPart == null) return null
+        val cur = part
+        if (cur == expectedPart) return null
+        if (temporarily) thumbnailing = true
+        setPart(expectedPart)
+        return cur
+    }
+
+    /** Renders [twip] into a [pxW]×[pxH] bitmap. Reuses one direct buffer. Returns null if [shouldRender] turns false on the lok thread. */
+    suspend fun renderTile(
+        pxW: Int,
+        pxH: Int,
+        twip: TwipRect,
+        partIndex: Int? = null,
+        shouldRender: () -> Boolean = { true }
+    ): Bitmap? = lok {
+        if (!shouldRender()) return@lok null
+        val w = pxW.coerceIn(1, 2048)
+        val h = pxH.coerceIn(1, 2048)
+        val wasThumb = thumbnailing
+        val prevPart = ensurePart(partIndex, temporarily = true)
+        try {
+            if (!shouldRender()) return@lok null
+            val needed = w * h * 4
+            val buf = ensureBuffer(tileBuffer, needed).also { tileBuffer = it }
+            clearBuffer(buf, needed)
+            paintTile(
+                buf, w, h,
+                twip.x.toSafeInt(), twip.y.toSafeInt(),
+                twip.w.coerceAtLeast(1).toSafeInt(), twip.h.coerceAtLeast(1).toSafeInt()
+            )
+            // Retry once if LibreOffice returned early right after a part switch.
+            if (!hasPaintedPixels(buf, w, h) && partIndex != null) {
+                setPart(partIndex)
+                clearBuffer(buf, needed)
+                paintTile(
+                    buf, w, h,
+                    twip.x.toSafeInt(), twip.y.toSafeInt(),
+                    twip.w.coerceAtLeast(1).toSafeInt(), twip.h.coerceAtLeast(1).toSafeInt()
+                )
+            }
+            bitmapFromBuffer(buf, w, h, opaqueWhiteBg = true)
+        } finally {
+            if (prevPart != null && part != prevPart) setPart(prevPart)
+            thumbnailing = wasThumb
+        }
+    }
+
+    /** Whole part [index] (or current part when null) scaled to [width]×[height] — slides & slideshow. */
+    suspend fun renderPart(index: Int? = null, width: Int, height: Int): Bitmap? = lok {
+        val w = width.coerceIn(1, 4096)
+        val h = height.coerceIn(1, 4096)
+        val wasThumb = thumbnailing
+        if (index != null && part != index) {
+            thumbnailing = true
+            setPart(index)
+        }
+        try {
+            var dw = documentWidth
+            var dh = documentHeight
+            if (dw <= 0L || dh <= 0L) {
+                if (index != null) setPart(index)
+                dw = documentWidth
+                dh = documentHeight
+            }
+            if (dw <= 0L || dh <= 0L) {
+                OfficeEngine.logRender("renderPart empty size part=${index ?: part} doc=${dw}x${dh}")
+                return@lok null
+            }
+            val needed = w * h * 4
+            val buf = ensureBuffer(partBuffer, needed).also { partBuffer = it }
+            clearBuffer(buf, needed)
+            paintTile(buf, w, h, 0, 0, dw.toSafeInt(), dh.toSafeInt())
+            if (!hasPaintedPixels(buf, w, h)) {
+                OfficeEngine.logRender("renderPart retry blank part=${index ?: part} ${w}x${h} doc=${dw}x${dh}")
+                if (index != null) setPart(index)
+                clearBuffer(buf, needed)
+                paintTile(buf, w, h, 0, 0, dw.toSafeInt(), dh.toSafeInt())
+            }
+            if (!hasPaintedPixels(buf, w, h)) {
+                OfficeEngine.logRender("renderPart STILL blank part=${index ?: part} ${w}x${h} doc=${dw}x${dh}")
+                return@lok null
+            }
+            bitmapFromBuffer(buf, w, h, opaqueWhiteBg = true)
+        } finally {
+            // For renderPart(index, ...) keep the slide selected so follow-up calls stay on it.
+            thumbnailing = wasThumb
+        }
     }
 
     /** Thumbnail of part [index] (slide / sheet) without leaving the current part visibly. */
-    suspend fun renderThumbnail(index: Int, width: Int): Bitmap = lok {
+    suspend fun renderThumbnail(index: Int, width: Int): Bitmap? = lok {
         val widthPx = width.coerceIn(1, 2048)
         val cur = part
         thumbnailing = true
-        val (buf, hp) = try {
+        try {
             if (cur != index) setPart(index)
-            val w = documentWidth.coerceAtLeast(1); val h = documentHeight.coerceAtLeast(1)
+            val w = documentWidth
+            val h = documentHeight
+            if (w <= 0L || h <= 0L) {
+                OfficeEngine.logRender("renderThumbnail empty size part=$index doc=${w}x${h}")
+                return@lok null
+            }
             val height = (widthPx * h / w).toInt().coerceIn(1, widthPx * 3)
             val needed = widthPx * height * 4
             val b = ensureBuffer(thumbBuffer, needed).also { thumbBuffer = it }
-            b.clear()
-            b.limit(needed)
+            clearBuffer(b, needed)
             paintTile(b, widthPx, height, 0, 0, w.toSafeInt(), h.toSafeInt())
-            b to height
+            if (!hasPaintedPixels(b, widthPx, height)) {
+                setPart(index)
+                clearBuffer(b, needed)
+                paintTile(b, widthPx, height, 0, 0, w.toSafeInt(), h.toSafeInt())
+            }
+            if (!hasPaintedPixels(b, widthPx, height)) return@lok null
+            bitmapFromBuffer(b, widthPx, height, opaqueWhiteBg = true)
         } finally {
             if (part != cur) setPart(cur)
             thumbnailing = false
         }
-        buf.rewind()
-        Bitmap.createBitmap(widthPx, hp, Bitmap.Config.ARGB_8888).apply { copyPixelsFromBuffer(buf) }
     }
 
     /** Tells the core the current pixel/twip ratio (Calc & selection handles depend on it). */

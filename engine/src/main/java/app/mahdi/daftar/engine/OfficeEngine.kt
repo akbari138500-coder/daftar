@@ -181,12 +181,23 @@ object OfficeEngine {
         } ?: throw EngineException(mapLoadError(runCatching { o.error }.getOrNull()))
         try {
             doc.initializeForRendering()
-            DocSession(doc, file, DocKind.of(doc.documentType)).also { callbackOwner = it }
+            val kind = DocKind.of(doc.documentType)
+            if (kind == DocKind.PRESENTATION || kind == DocKind.DRAWING) {
+                runCatching { doc.setPartMode(Document.PART_MODE_SLIDE) }
+                runCatching { doc.setPart(0) }
+            }
+            val w = runCatching { doc.documentWidth }.getOrDefault(0L)
+            val h = runCatching { doc.documentHeight }.getOrDefault(0L)
+            val p = runCatching { doc.parts }.getOrDefault(0)
+            log("open: kind=$kind parts=$p size=${w}x${h}")
+            DocSession(doc, file, kind).also { callbackOwner = it }
         } catch (t: Throwable) {
             runCatching { doc.setMessageCallback(null); doc.destroy() }
             throw t
         }
     }
+
+    internal fun logRender(msg: String) = log("render: $msg")
 
     private var pendingOwner: Pair<DocSession, () -> Unit>? = null
 

@@ -40,7 +40,10 @@ fun SlideShow(vm: EditorViewModel, onExit: () -> Unit) {
     val ctx = LocalContext.current
     var index by remember { mutableIntStateOf(vm.part) }
     var size by remember { mutableStateOf(IntSize.Zero) }
-    var slide by remember { mutableStateOf<ImageBitmap?>(null) }
+    var slide by remember { mutableStateOf<Pair<Int, ImageBitmap>?>(null) }
+    var loading by remember { mutableStateOf(true) }
+    var renderFailed by remember { mutableStateOf(false) }
+    var retryTick by remember { mutableIntStateOf(0) }
     var chrome by remember { mutableStateOf(false) }
     var video by remember { mutableStateOf(false) }
     val playing by vm.media.playing.collectAsState()
@@ -48,6 +51,7 @@ fun SlideShow(vm: EditorViewModel, onExit: () -> Unit) {
     BackHandler(onBack = onExit)
 
     DisposableEffect(Unit) {
+        vm.cancelThumbnails()
         val win = (ctx as Activity).window
         val ctl = WindowCompat.getInsetsController(win, win.decorView)
         ctl.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -60,14 +64,26 @@ fun SlideShow(vm: EditorViewModel, onExit: () -> Unit) {
         }
     }
 
-    LaunchedEffect(index, size) {
-        if (size.width <= 0 || size.height <= 0 || vm.docW <= 0 || vm.docH <= 0) return@LaunchedEffect
-        val ratio = vm.docW.toFloat() / vm.docH.toFloat()
+    LaunchedEffect(index, size, retryTick) {
+        if (size.width <= 0 || size.height <= 0) return@LaunchedEffect
+        loading = true
+        renderFailed = false
+        val docW = vm.docW.coerceAtLeast(1)
+        val docH = vm.docH.coerceAtLeast(1)
+        val ratio = docW.toFloat() / docH.toFloat()
         val (w, h) = if (size.width.toFloat() / size.height.toFloat() > ratio)
-            (size.height * ratio).toInt().coerceAtLeast(1) to size.height
+            (size.height * ratio).toInt().coerceIn(64, 2048) to size.height.coerceIn(64, 2048)
         else
-            size.width to (size.width / ratio).toInt().coerceAtLeast(1)
-        slide = vm.slideBitmap(index, w, h)?.asImageBitmap()
+            size.width.coerceIn(64, 2048) to (size.width / ratio).toInt().coerceIn(64, 2048)
+        val bmp = vm.slideBitmap(index, w, h)
+        if (bmp != null) {
+            slide = index to bmp.asImageBitmap()
+            renderFailed = false
+        } else {
+            slide = null
+            renderFailed = true
+        }
+        loading = false
         vm.onSlideVisible(index, autoStart = true)
     }
 
@@ -101,7 +117,20 @@ fun SlideShow(vm: EditorViewModel, onExit: () -> Unit) {
                 }
             ) { _, d -> total += d }
         }) {
-        slide?.let { Image(it, null, Modifier.align(Alignment.Center).fillMaxSize(), contentScale = ContentScale.Fit) }
+        val currentSlide = slide?.takeIf { it.first == index }?.second
+        currentSlide?.let { Image(it, null, Modifier.align(Alignment.Center).fillMaxSize(), contentScale = ContentScale.Fit) }
+        if (loading && currentSlide == null) {
+            CircularProgressIndicator(Modifier.align(Alignment.Center), color = Color.White)
+        } else if (renderFailed) {
+            Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("رندر این اسلاید ناموفق بود.", color = Color.White)
+                Spacer(Modifier.height(12.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { retryTick++ }) { Text("تلاش دوباره", color = Color.White) }
+                    TextButton(onClick = onExit) { Text("خروج", color = Color.White) }
+                }
+            }
+        }
 
         val items = vm.slideMedia[index].orEmpty()
         if (chrome || items.isNotEmpty()) Row(

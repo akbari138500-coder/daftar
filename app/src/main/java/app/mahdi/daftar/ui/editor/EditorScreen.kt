@@ -156,7 +156,7 @@ fun EditorScreen(uri: Uri?, blank: BlankKind?, onClose: () -> Unit) {
                         navigationIcon = { IconButton(onClick = ::handleBack) { Text("→") } },
                         actions = {
                             if (vm.kind == DocKind.PRESENTATION)
-                                TextButton(onClick = { vm.showingSlides = true }) { Text("▶ نمایش") }
+                                TextButton(onClick = { vm.cancelThumbnails(); vm.showingSlides = true }) { Text("▶ نمایش") }
                             IconButton(onClick = { searching = !searching }) { Text("⌕") }
                             IconButton(onClick = { vm.save() }) { Text("ذخیره") }
                             Box {
