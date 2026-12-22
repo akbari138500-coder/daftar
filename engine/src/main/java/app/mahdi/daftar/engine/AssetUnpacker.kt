@@ -8,7 +8,7 @@ import java.io.FileNotFoundException
 
 /**
  * The LibreOffice core expects part of its install tree as real files in the
- * app's data dir (its bootstrap rc files say so: UNO_TYPES=$APP_DATA_DIR/program/*.rdb,
+ * app's data dir (its bootstrap rc files say so: UNO_TYPES=$APP_DATA_DIR/program/udkapi.rdb …,
  * FONTCONFIG_FILE=$APP_DATA_DIR/etc/fonts/fonts.conf, UserInstallation=$APP_DATA_DIR,
  * user fonts in $APP_DATA_DIR/user/fonts). The upstream LibreOffice Viewer copies
  * assets/unpack/ into dataDir in LibreOfficeMainActivity before touching LOK; without
