@@ -95,40 +95,71 @@ echo "== core built in $(( ($(date +%s) - start) / 60 )) min"
 
 # The core links one big liblo-native-code.so and packages its own Android app;
 # take the native libs + assets from that APK, exactly as the core lays them out.
-# The top-level make links liblo-native-code.so and stages the assets in
-# android/source/assets; only the optional gradle step packs them into an APK.
-# Use the APK when one exists, otherwise take the staged files directly.
-APK="$(find android -name '*.apk' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n1 | cut -d' ' -f2- || true)"
+# The top-level make links liblo-native-code.so (+ NSS + libc++_shared) into
+# android/jniLibs/<abi> ("link-so"). With Java disabled it never runs gradle, so
+# there is no APK and no assets dir: rebuild the assets here exactly as
+# android/source/build.gradle does (copyUnpackAssets, copyAssets, createRCfiles,
+# StrippedUI config). If an APK does exist (Java-enabled build), use it instead.
 rm -rf "$ENGINE/assets" "$ENGINE/jniLibs"
 mkdir -p "$ENGINE/assets" "$ENGINE/jniLibs/arm64-v8a"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+APK="$(find android -name '*.apk' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n1 | cut -d' ' -f2- || true)"
 if [ -n "$APK" ]; then
   echo "== using $APK"
   unzip -q "$APK" 'assets/*' 'lib/arm64-v8a/*' -d "$TMP"
   cp -a "$TMP/assets/." "$ENGINE/assets/"
   cp -a "$TMP/lib/arm64-v8a/." "$ENGINE/jniLibs/arm64-v8a/"
 else
-  echo "== no APK (gradle step not run); taking staged libs + assets from android/"
-  newest() { find android -name "$1" -type f -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n1 | cut -d' ' -f2-; }
-  LIB="$(newest liblo-native-code.so)"
-  CXX="$(newest libc++_shared.so)"
-  [ -n "$CXX" ] || CXX="$(find "$NDK" -path '*aarch64-linux-android*' -name libc++_shared.so | head -n1)"
-  [ -n "$LIB" ] || { echo "liblo-native-code.so not found under android/" >&2; exit 1; }
-  echo "   lib: $LIB"; echo "   c++: $CXX"
-  cp "$LIB" "$CXX" "$ENGINE/jniLibs/arm64-v8a/"
-  for so in $(find android/jniLibs android/source/jniLibs android/source/libs -path '*arm64-v8a*' -name '*.so' 2>/dev/null); do
-    b=$(basename "$so"); [ -e "$ENGINE/jniLibs/arm64-v8a/$b" ] || cp "$so" "$ENGINE/jniLibs/arm64-v8a/"
-  done
-  SRC_ASSETS=""
-  for d in android/source/assets android/assets; do [ -s "$d/program/fundamentalrc" ] && { SRC_ASSETS="$d"; break; }; done
-  if [ -z "$SRC_ASSETS" ]; then
-    echo "== staging assets with make -C android/source copy-stuff"
-    make -C android/source copy-stuff 2>&1 | tail -n 20 || true
-    for d in android/source/assets android/assets; do [ -s "$d/program/fundamentalrc" ] && { SRC_ASSETS="$d"; break; }; done
+  echo "== no APK (Java off, gradle skipped): assembling engine from instdir like build.gradle"
+  CORE="$PWD"
+  # make sure link-so ran (cheap if already up to date)
+  if [ ! -s android/jniLibs/arm64-v8a/liblo-native-code.so ]; then
+    make -C android/source link-so
   fi
-  [ -n "$SRC_ASSETS" ] || { echo "staged assets not found (looked for */assets/program/fundamentalrc)" >&2; find android -maxdepth 3 -type d -name 'assets*' >&2; exit 1; }
-  echo "   assets: $SRC_ASSETS"
-  cp -aL "$SRC_ASSETS/." "$ENGINE/assets/"
+  cp -a android/jniLibs/arm64-v8a/. "$ENGINE/jniLibs/arm64-v8a/"
+  cfg() { sed -n "s/^export $1=//p" "$CORE/config_host.mk" | tail -n1; }
+  INST="$CORE/instdir"
+  ETC="$(cfg LIBO_ETC_FOLDER)"; ETC="${ETC:-program}"
+  UREMISC="$(cfg LIBO_URE_MISC_FOLDER)"; UREMISC="${UREMISC:-program}"
+  RES="$(cfg LIBO_SHARE_RESOURCE_FOLDER)"; RES="${RES:-program/resource}"
+  MAJ="$(cfg LIBO_VERSION_MAJOR)"; MIN="$(cfg LIBO_VERSION_MINOR)"
+  A="$ENGINE/assets"; U="$A/unpack"
+  # copyUnpackAssets
+  mkdir -p "$U/program" "$U/user/fonts" "$U/etc/fonts"
+  cp "$INST/$ETC/types/offapi.rdb" "$U/program/"
+  [ -f "$INST/$ETC/types/oovbaapi.rdb" ] && cp "$INST/$ETC/types/oovbaapi.rdb" "$U/program/"
+  cp "$INST/$UREMISC/types.rdb" "$U/program/udkapi.rdb"
+  for p in 'Liberation*.ttf' 'Caladea-*.ttf' 'Carlito-*.ttf' 'Gen*.ttf' 'opens___.ttf'; do
+    find "$INST/share/fonts/truetype" -maxdepth 1 -name "$p" -exec cp {} "$U/user/fonts/" \; 2>/dev/null || true
+  done
+  sed 's/@@APPLICATION_ID@@/app.mahdi.daftar/g' android/source/fonts.conf > "$U/etc/fonts/fonts.conf"
+  # copyAssets
+  mkdir -p "$A/program/resource" "$A/share/config" "$A/share/registry/res"
+  ( cd "$INST/share/config" && find . \( -name 'images_*.zip' -o -path '*/simpress/*.xml' \
+      -o -name annotation.ui -o -name hfmenubutton.ui -o -name inforeadonlydialog.ui -o -name pbmenubutton.ui \
+      -o -name scrollbars.ui -o -name tabbuttons.ui -o -name tabbuttonsmirrored.ui -o -name tabviewbar.ui \) \
+      -type f -print0 | xargs -0 -r cp --parents -t "$A/share/config" )
+  cp "$INST/program/services.rdb" "$A/program/"
+  if [ -f "$INST/program/services/services.rdb" ]; then mkdir -p "$A/program/services"; cp "$INST/program/services/services.rdb" "$A/program/services/"; fi
+  cp "$INST/$RES"/*en-US.res "$A/program/resource/" 2>/dev/null || true
+  ( cd "$INST/share" && find registry filter -type f ! -path registry/main.xcd ! -path registry/res/registry_en-US.xcd \
+      -print0 2>/dev/null | xargs -0 -r cp --parents -t "$A/share" )
+  cp workdir/CustomTarget/i18npool/breakiterator/*.data "$A/share/" 2>/dev/null || true
+  # StrippedUI flavour: trimmed main.xcd + en-US registry, empty soffice.cfg marker
+  python3 android/mobile-config.py "$INST/share/registry/main.xcd" "$A/share/registry/main.xcd"
+  python3 android/mobile-config.py "$INST/share/registry/res/registry_en-US.xcd" "$A/share/registry/res/registry_en-US.xcd"
+  mkdir -p "$A/share/config/soffice.cfg"; : > "$A/share/config/soffice.cfg/empty"
+  # createRCfiles
+  printf '%s\n' '[Bootstrap]' 'Logo=1' 'NativeProgress=1' 'URE_BOOTSTRAP=file:///assets/program/fundamentalrc' \
+    'HOME=$APP_DATA_DIR/cache' 'OSL_SOCKET_PATH=$APP_DATA_DIR/cache' > "$U/program/sofficerc"
+  printf '%s\n' '[Bootstrap]' 'LO_LIB_DIR=file://$APP_DATA_DIR/lib/' 'BRAND_BASE_DIR=file:///assets' 'BRAND_SHARE_SUBDIR=share' \
+    'CONFIGURATION_LAYERS=xcsxcu:${BRAND_BASE_DIR}/share/registry res:${BRAND_BASE_DIR}/share/registry' \
+    'URE_BIN_DIR=file:///assets/ure/bin/dir/nothing-here/we-can/exec-anyway' > "$A/program/fundamentalrc"
+  printf '%s\n' '[Bootstrap]' 'InstallMode=<installmode>' "ProductKey=LibreOffice $MAJ.$MIN" 'UserInstallation=file://$APP_DATA_DIR' > "$A/program/bootstraprc"
+  printf '%s\n' '[Bootstrap]' 'URE_INTERNAL_LIB_DIR=file://$APP_DATA_DIR/lib/' \
+    'UNO_TYPES=file://$APP_DATA_DIR/program/udkapi.rdb file://$APP_DATA_DIR/program/offapi.rdb file://$APP_DATA_DIR/program/oovbaapi.rdb' \
+    'UNO_SERVICES=file:///assets/program/services.rdb file:///assets/program/services/services.rdb' > "$A/program/unorc"
+  printf '%s\n' '[Version]' 'AllLanguages=en-US' "buildid=$(git -C "$CORE" log -1 --format=%H 2>/dev/null || echo unknown)" 'ReferenceOOoMajorMinor=4.1' > "$A/program/versionrc"
 fi
 
 # ---- prune what the build still drags in -------------------------------------------------
