@@ -95,19 +95,41 @@ echo "== core built in $(( ($(date +%s) - start) / 60 )) min"
 
 # The core links one big liblo-native-code.so and packages its own Android app;
 # take the native libs + assets from that APK, exactly as the core lays them out.
+# The top-level make links liblo-native-code.so and stages the assets in
+# android/source/assets; only the optional gradle step packs them into an APK.
+# Use the APK when one exists, otherwise take the staged files directly.
 APK="$(find android -name '*.apk' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n1 | cut -d' ' -f2- || true)"
-if [ -z "$APK" ]; then
-  echo "No core APK found. Run 'make' inside $WORK/core/android/source, then re-run this script." >&2
-  exit 1
-fi
-echo "== using $APK"
-
 rm -rf "$ENGINE/assets" "$ENGINE/jniLibs"
 mkdir -p "$ENGINE/assets" "$ENGINE/jniLibs/arm64-v8a"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
-unzip -q "$APK" 'assets/*' 'lib/arm64-v8a/*' -d "$TMP"
-cp -a "$TMP/assets/." "$ENGINE/assets/"
-cp -a "$TMP/lib/arm64-v8a/." "$ENGINE/jniLibs/arm64-v8a/"
+if [ -n "$APK" ]; then
+  echo "== using $APK"
+  unzip -q "$APK" 'assets/*' 'lib/arm64-v8a/*' -d "$TMP"
+  cp -a "$TMP/assets/." "$ENGINE/assets/"
+  cp -a "$TMP/lib/arm64-v8a/." "$ENGINE/jniLibs/arm64-v8a/"
+else
+  echo "== no APK (gradle step not run); taking staged libs + assets from android/"
+  newest() { find android -name "$1" -type f -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n1 | cut -d' ' -f2-; }
+  LIB="$(newest liblo-native-code.so)"
+  CXX="$(newest libc++_shared.so)"
+  [ -n "$CXX" ] || CXX="$(find "$NDK" -path '*aarch64-linux-android*' -name libc++_shared.so | head -n1)"
+  [ -n "$LIB" ] || { echo "liblo-native-code.so not found under android/" >&2; exit 1; }
+  echo "   lib: $LIB"; echo "   c++: $CXX"
+  cp "$LIB" "$CXX" "$ENGINE/jniLibs/arm64-v8a/"
+  for so in $(find android/jniLibs android/source/jniLibs android/source/libs -path '*arm64-v8a*' -name '*.so' 2>/dev/null); do
+    b=$(basename "$so"); [ -e "$ENGINE/jniLibs/arm64-v8a/$b" ] || cp "$so" "$ENGINE/jniLibs/arm64-v8a/"
+  done
+  SRC_ASSETS=""
+  for d in android/source/assets android/assets; do [ -s "$d/program/fundamentalrc" ] && { SRC_ASSETS="$d"; break; }; done
+  if [ -z "$SRC_ASSETS" ]; then
+    echo "== staging assets with make -C android/source copy-stuff"
+    make -C android/source copy-stuff 2>&1 | tail -n 20 || true
+    for d in android/source/assets android/assets; do [ -s "$d/program/fundamentalrc" ] && { SRC_ASSETS="$d"; break; }; done
+  fi
+  [ -n "$SRC_ASSETS" ] || { echo "staged assets not found (looked for */assets/program/fundamentalrc)" >&2; find android -maxdepth 3 -type d -name 'assets*' >&2; exit 1; }
+  echo "   assets: $SRC_ASSETS"
+  cp -aL "$SRC_ASSETS/." "$ENGINE/assets/"
+fi
 
 # ---- prune what the build still drags in -------------------------------------------------
 A="$ENGINE/assets"
